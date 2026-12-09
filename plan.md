@@ -469,7 +469,8 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      Action<Action>? deferTerminal = null)` passing
      `inner.Name`, `inner.ServerEndPoint`, `inner.RequestTtl`,
      `loggerOverride ?? inner.Log`, `memoryOverride ?? inner.Memory`, and `timerFactory` to the
-     base; store `timeProvider ?? UtcNowDateTimeProvider.Instance`; construct the link with
+     base; set `deferTerminal ??= work => ThreadPool.QueueUserWorkItem(_ => work());`; store
+     `timeProvider ?? UtcNowDateTimeProvider.Instance`; construct the link with
      `RRConverterProtocol.DmMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `public override int MessageMaxByteSize => RRConverterProtocol.OuterMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `protected override bool StartCarrier()`: call
@@ -499,7 +500,9 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - pump thread: `AutoResetEvent` with a timed wait of `PumpPeriodMilliseconds`; each iteration
      swaps and drains the lock-protected inbound queue. For each payload, call
      `link.ProcessIncoming(payload)` when `RRConverterProtocol.IsDmPacket(payload)` is true (the DM
-     releases it); otherwise parse and handle it as a control frame. Then drain the pre-handshake
+     releases it); otherwise parse and handle it as a control frame and release the frame after
+     parsing. If any `inner.Request` returns `InvalidMessage`, the wrapper still owns the payload and
+     releases it. Then drain the pre-handshake
      queue into the link after acceptance (if `link.Enqueue` returns `BufferOverflow`, leave the head
      frame queued and retry next iteration), pump the link into a pre-sized DM output queue, send
      `Data` segments for queued DM packets up to
@@ -564,10 +567,12 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - `ScriptedConverterServer : IRRUnreliableServerHandler` that parses the link protocol, answers
      `HandshakeRequest`, answers `Data` with a `Poll` keepalive, and holds a `Poll` until the test
      releases it; it owns an `RRConverterLink` so tests can inject downlink frames;
-   - `RecordingRRReliableHandlers.cs` with recording `IRRReliableClientHandler` and
+   - `RecordingRRReliableHandlers.cs` with recording `IRRReliableRequestHandler` and
      `IRRReliableServerHandler` doubles (the client handler derives from `RRRequestHandler`) and a
-     recording `IRRUnreliableRequestHandler` for the scripted peer. Add the file to the harness
-     listing in `README.md`.
+     recording `IRRUnreliableRequestHandler` for the scripted peer;
+   - `TrackingMemoryRental.cs` with `Acquired`/`Released` counters and a self-test asserting
+     `Acquired - Released == live`; thread it through `memoryOverride` in the ownership tests. Add
+     both files to the harness listing in `README.md`.
 3. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/RRUnreliableToRRReliableClientTests.cs` with
    fixture `RRUnreliableToRRReliableClientTests` and `[Category("Factory.RRConverter")]`. The
    fixture constructs the wrapper with `startPumpThread: false`, `handlerPoolCapacity: 1` where the
@@ -641,10 +646,10 @@ answers every incoming segment with a valid downlink batch.
    - constructor `(IRRUnreliableServerTransport inner, IMemoryRental? memoryOverride,
      ILogger? loggerOverride, ITimerFactory? timerFactory, IDateTimeProvider? timeProvider,
      bool startPumpThread = true, Action<Action>? deferTerminal = null)` passing `inner.Name`,
-     `inner.ResponseTtl`, the logger/memory, and `timerFactory` to the base; store the clock and
-     `deferTerminal` (default `ThreadPool.QueueUserWorkItem`); create the session registry. Each
-     session stores the `requestTtlMs` from the accepted handshake and uses it for
-     `HoldMilliseconds`;
+     `inner.ResponseTtl`, the logger/memory, and `timerFactory` to the base; set
+     `deferTerminal ??= work => ThreadPool.QueueUserWorkItem(_ => work());`; store the clock; create
+     the session registry. Each session stores the `requestTtlMs` from the accepted handshake and
+     uses it for `HoldMilliseconds`;
    - `public override int MessageMaxByteSize => RRConverterProtocol.OuterMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `protected override bool StartCarrier()`: `StartDispatch()`; `inner.Init(linkHandler)`;
      `inner.Start(reason => deferTerminal(() => { if (IsStarted && !_stopping)
