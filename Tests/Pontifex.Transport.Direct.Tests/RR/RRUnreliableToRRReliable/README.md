@@ -129,6 +129,9 @@ types belong in `Harness/`; groups must not contain harness.
 - The Direct RR unreliable carrier internals and lifecycle: the `RRUnreliableDirect` suite owns
   them.
 - The reusable RR reliable core and the RR reliable Direct carrier: their own suites cover them.
+- Exact-once buffer ownership accounting for queued, dropped, and teardown paths: the Factory
+  `RRConverter` suite asserts it with a tracking memory rental. This suite follows the release
+  rules in its handlers but does not re-count them.
 - Cross-process or socket behaviour: the Direct carrier is in-process only.
 
 ## Rules

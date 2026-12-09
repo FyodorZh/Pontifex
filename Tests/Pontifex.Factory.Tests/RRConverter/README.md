@@ -56,9 +56,9 @@ others. The suite file names abbreviate the group by its first component.
   [RR Unreliable Specification](../../../Pontifex/Abstractions/Transports/RR/Unreliable/Specification.md),
   [RR Reliable Specification](../../../Pontifex/Abstractions/Transports/RR/Reliable/Specification.md)
   — the transport contracts the converter preserves and the request/response TTLs it inherits.
-
-The converter-owned implementation specification is a later deliverable of the conversion work and
-will be linked here when it exists.
+- [Converter implementation specification](../../../Pontifex/Converters/RRUnreliable/Specification.md)
+  — the normative contract of this implementation: the segment protocol, the parameters, the
+  lifecycle, the bounded deviations, and the implementation-defined choices.
 
 ## Layers
 

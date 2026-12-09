@@ -18,7 +18,8 @@
   [RRUnreliableFrame.cs](../../../Pontifex/Implementations/RR/Unreliable/RRUnreliableFrame.cs),
   [DeliveryManager.cs](../../../Pontifex/Utils/DeliveryManager/DeliveryManager.cs),
   [MessagePacker.cs](../../../Pontifex/Utils/DeliveryManager/MessagePacker.cs),
-  [RR Specification](../../../Pontifex/Abstractions/Transports/RR/Specification.md)
+  [RR Specification](../../../Pontifex/Abstractions/Transports/RR/Specification.md),
+  [Converter implementation specification](../../../Pontifex/Converters/RRUnreliable/Specification.md)
 
 The physical segment is either a delivery-managed packet or a control frame. A delivery-managed
 packet starts with a `Bool` discriminator; a control frame starts with a `Short` version and is
@@ -26,7 +27,8 @@ packet starts with a `Bool` discriminator; a control frame starts with a `Short`
 for a request, `[int outerMax]` for an accepted reply, `[array text?]` for a reject, and empty for a
 poll. Both sides use the same conversion from the inner maximum: the delivery-manager maximum is
 five bytes below it, the outer maximum is the delivery maximum minus the largest reliable header and
-the list-count varint. The converter-owned implementation specification is a later deliverable.
+the list-count varint. The normative converter contract is
+[the implementation specification](../../../Pontifex/Converters/RRUnreliable/Specification.md).
 
 ## Covered tests
 
@@ -204,7 +206,7 @@ part of the ceiling gate.
 
 ## Planned
 
-No allocation probe or group is outstanding. The default-graph path selection for
+No suite test, allocation probe, or group is outstanding. The default-graph path selection for
 `RRUnreliable -> RRReliable` is covered by the loose `ConvertersGraphTests` fixture outside this
 suite; it is not part of this layer's coverage table.
 
@@ -224,5 +226,6 @@ suite; it is not part of this layer's coverage table.
 - **The reusable reliable core and the inner unreliable transport.** Their behaviour is owned by
   their own suites. This suite asserts only the frame headers and delivery-manager limits that the
   converter's size math depends on.
-- **The converter-owned implementation specification.** It is written after the implementation
-  exists, so this layer's contract reference points at the type files only.
+- **Specification conformance as a test.** The conformance walk of the implementation
+  specification is a review activity, not an executable suite test; the specification is the
+  contract this layer proves.

@@ -38,3 +38,4 @@ tests by design.
 | Converter allocation probes | The allocation facet measures the link and wrappers on a manual pump in the Factory `RRConverter` suite; the Direct carrier's thread and channel allocations are outside the converter-owned budget. |
 | A non-integration fixture and a non-zero default run | The Direct carrier and the converted transports use real threads, so every fixture is an integration facet. A scripted single-threaded Direct variant does not exist. |
 | Direct carrier internals and lifecycle | The `RRUnreliableDirect` suite owns the carrier behaviour; this suite uses the carrier only as the inner pair. |
+| Exact-once buffer ownership accounting | The Factory `RRConverter` suite asserts it with a tracking memory rental across the success, drop, and teardown paths. This suite follows the release rules in its recording handlers but does not re-count live resources. |
