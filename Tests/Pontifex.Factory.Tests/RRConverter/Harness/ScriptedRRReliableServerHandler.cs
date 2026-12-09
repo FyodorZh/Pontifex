@@ -53,6 +53,24 @@ internal sealed class ScriptedRRReliableServerHandler : IRRReliableServerHandler
         }
     }
 
+    public IReadOnlyList<int> RequestSizes
+    {
+        get
+        {
+            lock (_sync)
+            {
+                var sizes = new int[_requests.Count];
+
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    sizes[i] = _requests[i].Size;
+                }
+
+                return sizes;
+            }
+        }
+    }
+
     public IReadOnlyList<IEndPoint> RequestSources
     {
         get
@@ -128,6 +146,27 @@ internal sealed class ScriptedRRReliableServerHandler : IRRReliableServerHandler
         {
             result = record.Response.Finish();
         }
+
+        lock (_sync)
+        {
+            _sendResults.Add(result);
+            Monitor.PulseAll(_sync);
+        }
+
+        return result;
+    }
+
+    /// <summary>Completes the request at <paramref name="index"/> normally.</summary>
+    public SendResult Finish(int index)
+    {
+        RequestRecord record;
+
+        lock (_sync)
+        {
+            record = _requests[index];
+        }
+
+        SendResult result = record.Response.Finish();
 
         lock (_sync)
         {

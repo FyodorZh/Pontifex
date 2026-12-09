@@ -7,6 +7,7 @@
 - **Directory:** `Tests/Pontifex.Factory.Tests/RRConverter`
 - **Inheritance parent:** — (root, Test Suit)
 - **Contract:**
+  [RRUnreliableToRRReliableConverter.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableConverter.cs),
   [RRConverterProtocol.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterProtocol.cs),
   [RRConverterLink.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterLink.cs),
   [RRUnreliableToRRReliableClient.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableClient.cs),
@@ -150,6 +151,24 @@ the list-count varint. The converter-owned implementation specification is a lat
 | `InnerStop_WhenInnerStops_InvalidatesTheServerAndInvokesOnStopped` | Inner stop propagation. | An inner stop invalidates the outer transport and invokes `onStopped` with a `ChainFail`. | The inline test deferral keeps the assertion deterministic. |
 | `Pump_WithProductionThread_RunsEveryResponseAndHeldHandleOnThePumpThread` | One pump thread per server. | Two production-pump clients interleave; every inner response send runs on `PumpThreadIdForTests`, which differs from the test thread, and every carrier request runs on a client pump thread, not the server pump. | `OnRequested` is observed through the fake network's request thread record because it runs synchronously inside the carrier send. The manual-pump enqueue-only test covers the classification rule. |
 
+### RRUnreliableToRRReliableConverter (end-to-end)
+
+| Test | Contract clause / behaviour | What it proves | Non-extractable notes |
+|---|---|---|---|
+| `Request_WhenAnsweredWithTwoResponsesAndFinish_DeliversOrderedResponsesAndNormalFinish` | The reliable request/response/finish contract survives the conversion. | A request reaches the server application, two responses arrive in order, and exactly one `Finish(Normal)` completes the client request. | The response sizes include the serialized array descriptor; the payload body is delivered. The link carries the reliable frames as delivery-managed packets in both directions. |
+| `Request_WhenRejected_CompletesAsRejected` | Rejection propagation. | A server `Reject` reaches the client as `Finish(Rejected)`. | The reject is a reliable finish frame carried over the link; the fake network is lossless. |
+| `Request_WhenCanceled_CompletesOnceAsCanceledAndTheServerHandleIsClosed` | Client cancellation. | Cancel completes the client request once with `Finish(Canceled)`, the cancel frame reaches the server, and a later application response on the server handle returns `Error`. | The cancel frame is queued by the outer core during `Cancel`, so it travels the same link as data. The FIFO link ordering assumes the lossless fake carrier; no retry is needed. |
+| `Request_WhenTheClientRequestTtlExpires_CompletesAsFailed` | Inherited client request TTL. | The outer client request TTL, driven by the manual timer factory, completes an unanswered request with `Finish(Failed)`. | The server response TTL is longer, so only the request TTL can fire. The same manual clock drives the inner transport, the converter, and the reusable core. |
+| `Request_WhenTheServerResponseTtlExpires_CompletesAsFailed` | Inherited server response TTL. | The outer server response TTL, driven by the manual timer factory, sends a failure finish that completes the client request with `Finish(Failed)`. | The client request TTL is longer, so only the server response TTL can fire; the response TTL is inherited from the inner server transport. |
+| `Request_WhenIssuedRightAfterStart_IsDeliveredAfterTheHandshake` | The pre-handshake queue. | A request issued immediately after `Start` is queued until the handshake is accepted, then delivered and completed normally. | No pump runs between `Start` and `Request`, so acceptance cannot have happened yet. |
+| `Request_WhenThePayloadIsExactlyTheMaximum_IsDeliveredEndToEnd` | The outer maximum is the true carrier limit. | A request of exactly `MessageMaxByteSize` is fragmented into the full delivery-manager chunk set, reassembled, and delivered with the same size. | The exact maximum is roughly 60 KiB for the 256-byte fake inner maximum, so it is covered here rather than on Direct. |
+| `Request_WhenThePayloadIsOneByteAboveTheMaximum_ReturnsMessageTooBig` | The upper size boundary. | One byte above `MessageMaxByteSize` returns `MessageTooBig`, and no data segment or server request is produced. | The reusable reliable core validates the payload before encoding, so the rejection is local and no segment is attempted. |
+| `Sessions_WhenTwoClientsAreActive_KeepIndependentHandlersAndSessions` | Per-client server sessions through the conversion. | Two clients keep independent converter sessions, application sources, and request handlers, each completing normally. | Both clients share one fake network, one inner server, and one server wrapper; the server wrapper owns the session registry. |
+| `Session_WhenReaped_AllowsAFreshClientFromTheSameEndpoint` | Idle reaping and the endpoint-identity rule. | An idle session is reaped, and a fresh client transport from the same endpoint handshakes into a fresh session and completes a request. | A new client wrapper is required: the reaped client's link delivery ids continue and cannot restart at the delivery manager's first id. The fake clock is advanced past `SessionIdleTimeoutMilliseconds`. |
+| `Converter_WhenTheInnerTransportHasTheWrongType_ThrowsArgumentException` | Role dispatch rejection. | The returned factory throws `ArgumentException` inside the factory when the produced transport is neither unreliable role. | The factory, not `Convert`, performs the dispatch, so the exception is raised when the factory is invoked. |
+| `Converter_WhenUsedWithTheProductionPump_RunsBothRolesAndAppliesTheOverrides` | The public converter contract. | The public converter produces the client and server wrappers for the matching roles, applies the memory and logger overrides, and runs end-to-end with the production pump. | The converter is called once per role with a role-specific inner factory. Both pumps are production threads; the assertion uses bounded events, not `PumpForTests`. The logger override is proven by a probe message reaching the override consumer while the inner transports use a separate logger. |
+| `Handshake_WhenThePeerNeverAnswers_LeavesTheTransportInvalid` | Handshake failure. | A handshake that never completes times out and leaves the client transport invalid, with one stop callback carrying a `ChainFail` whose reason is `TimeOut`. | The fake network drops every handshake request and the manual clock crosses the effective timeout inherited from the inner request TTL. No server session exists. |
+
 ### Harness self-tests
 
 | Test | Contract clause / behaviour | What it proves | Non-extractable notes |
@@ -161,9 +180,10 @@ the list-count varint. The converter-owned implementation specification is a lat
 
 | Missing test or gap | Owner | Reason |
 |---|---|---|
-| `Tests/Integration/` group: end-to-end conversion tests | This layer | The public converter is delivered by a later stage of the conversion work; the server wrapper's integration tests are already in the group. |
 | `Tests/Probes/` group: idle-pump and per-segment allocation probes | This layer | The probes need both wrappers and the direct manual-pump path; the group is created together with them and added to the README layout then. |
-| Converter registration in `ConvertersGraph.Default` and role dispatch | This layer | The public converter does not exist yet. |
+
+The default-graph path selection for `RRUnreliable -> RRReliable` is covered by the loose
+`ConvertersGraphTests` fixture outside this suite; it is not part of this layer's coverage table.
 
 ## Deferred by design
 

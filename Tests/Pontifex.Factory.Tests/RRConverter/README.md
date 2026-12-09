@@ -26,6 +26,9 @@ others. The suite file names abbreviate the group by its first component.
 
 ## Contract references
 
+- [RRUnreliableToRRReliableConverter.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableConverter.cs)
+  — the public converter: the `From`/`To` types, the role dispatch, and the memory/logger
+  overrides that are passed to the wrappers.
 - [RRConverterProtocol.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterProtocol.cs) —
   the physical segment protocol, the control envelopes, the handshake and pump constants, and the
   size formulas.
@@ -95,7 +98,8 @@ RRConverter/
     ├── RRConverterProtocolTests.cs
     ├── RRUnreliableToRRReliableClientTests.cs
     └── Integration/
-        └── RRUnreliableToRRReliableServerTests.cs
+        ├── RRUnreliableToRRReliableServerTests.cs
+        └── RRUnreliableToRRReliableTests.cs
 ```
 
 `Tests/` belongs to the single `RRConverter` layer. `Harness/` holds the link pair, the fake
@@ -106,8 +110,9 @@ recording handlers, the recording carrier consumer, and the tracking memory rent
 ## Groups
 
 `Tests/Integration/` is the declared integration group. It holds the fixtures that depend on the
-reused reliable core's dispatch thread or on a production pump; the current member is
-`RRUnreliableToRRReliableServerTests`.
+reused reliable core's dispatch thread, on a production pump, or on the full end-to-end flow. Its
+members are `RRUnreliableToRRReliableServerTests` (server wrapper over the scripted peers) and
+`RRUnreliableToRRReliableTests` (end-to-end client/server conversion and the public converter).
 
 ## Harness layout and sharing
 
@@ -210,6 +215,12 @@ Filter to the server wrapper fixture:
 dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRUnreliableToRRReliableServerTests" --logger "console;verbosity=detailed"
 ```
 
+Filter to the end-to-end conversion fixture:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRUnreliableToRRReliableTests" --logger "console;verbosity=detailed"
+```
+
 Run the harness self-tests:
 
 ```
@@ -244,9 +255,8 @@ inheritance tree, convert the suite to an Abstract Test Suit as described in
   `Factory.Converters` suite.
 - Converter-graph path selection and compilation wiring. Those belong to the loose
   `ConvertersGraphTests` and to the `Factory.Bootstrap` and `Factory.Compilation` suites.
-- Allocation ceilings and the public converter's end-to-end conversion. Those are the
-  `Factory.RRConverter.Allocation` and the remaining `Factory.RRConverter.Integration` work
-  delivered by later stages; the server wrapper's integration fixture is already in this suite.
+- Allocation ceilings. Those are the `Factory.RRConverter.Allocation` probes delivered by a later
+  stage; the group is not part of this suite yet.
 
 ## Rules
 
