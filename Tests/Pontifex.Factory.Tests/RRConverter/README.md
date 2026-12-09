@@ -97,9 +97,11 @@ RRConverter/
     ├── RRConverterLinkTests.cs
     ├── RRConverterProtocolTests.cs
     ├── RRUnreliableToRRReliableClientTests.cs
-    └── Integration/
-        ├── RRUnreliableToRRReliableServerTests.cs
-        └── RRUnreliableToRRReliableTests.cs
+    ├── Integration/
+    │   ├── RRUnreliableToRRReliableServerTests.cs
+    │   └── RRUnreliableToRRReliableTests.cs
+    └── Probes/
+        └── RRConverterAllocationTests.cs
 ```
 
 `Tests/` belongs to the single `RRConverter` layer. `Harness/` holds the link pair, the fake
@@ -113,6 +115,12 @@ recording handlers, the recording carrier consumer, and the tracking memory rent
 reused reliable core's dispatch thread, on a production pump, or on the full end-to-end flow. Its
 members are `RRUnreliableToRRReliableServerTests` (server wrapper over the scripted peers) and
 `RRUnreliableToRRReliableTests` (end-to-end client/server conversion and the public converter).
+
+`Tests/Probes/` is the declared allocation group. Its only fixture is
+`RRConverterAllocationTests`. The probes drive `RRConverterLink` and the client and server
+wrappers' manual pumps directly on the test thread, so the reused core's callback and dispatch
+threads are never measured. The fake network's thread recording is disabled for the probes so
+harness bookkeeping does not enter the ceiling.
 
 ## Harness layout and sharing
 
@@ -159,7 +167,8 @@ groups are recorded there too.
 - Suite root category: `Factory.RRConverter`. Every fixture in this suite carries it.
 - Additional filtering categories:
   - `Factory.RRConverter.Allocation` — allocation probes. Non-default facet; excluded from the
-    main filter.
+    main filter. The strict run is Release; the probes carry both the root category and this facet
+    category.
   - `Factory.RRConverter.Integration` — tests that depend on the reused reliable core's dispatch
     thread or on the end-to-end flow. Non-default facet; excluded from the main filter.
 - Harness category: `Factory.RRConverter.Harness`. It is carried by harness self-tests only; the
@@ -221,6 +230,18 @@ Filter to the end-to-end conversion fixture:
 dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRUnreliableToRRReliableTests" --logger "console;verbosity=detailed"
 ```
 
+Run the allocation facet. This is the strict run: it must use Release because the Debug build only
+asserts that measured values are non-negative, while Release asserts the zero idle gate and the
+absolute per-segment ceiling:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj -c Release --filter "TestCategory=Factory.RRConverter.Allocation" --logger "console;verbosity=detailed"
+```
+
+The default suite run (the main filter) excludes the allocation facet
+(`TestCategory!=Factory.RRConverter.Allocation`) and the integration facet, so a default run never
+executes allocation probes.
+
 Run the harness self-tests:
 
 ```
@@ -255,8 +276,10 @@ inheritance tree, convert the suite to an Abstract Test Suit as described in
   `Factory.Converters` suite.
 - Converter-graph path selection and compilation wiring. Those belong to the loose
   `ConvertersGraphTests` and to the `Factory.Bootstrap` and `Factory.Compilation` suites.
-- Allocation ceilings. Those are the `Factory.RRConverter.Allocation` probes delivered by a later
-  stage; the group is not part of this suite yet.
+- Allocation behaviour of the reused reliable core's callback and dispatch threads, the inner
+  unreliable transport as a standalone subject, and the delivery-manager internals as separate
+  subjects. The allocation facet measures only the converter-owned path that reaches those
+  components, and reports a single large-frame emission separately outside the ceiling.
 
 ## Rules
 

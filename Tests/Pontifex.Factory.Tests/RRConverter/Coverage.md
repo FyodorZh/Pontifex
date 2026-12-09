@@ -169,6 +169,32 @@ the list-count varint. The converter-owned implementation specification is a lat
 | `Converter_WhenUsedWithTheProductionPump_RunsBothRolesAndAppliesTheOverrides` | The public converter contract. | The public converter produces the client and server wrappers for the matching roles, applies the memory and logger overrides, and runs end-to-end with the production pump. | The converter is called once per role with a role-specific inner factory. Both pumps are production threads; the assertion uses bounded events, not `PumpForTests`. The logger override is proven by a probe message reaching the override consumer while the inner transports use a separate logger. |
 | `Handshake_WhenThePeerNeverAnswers_LeavesTheTransportInvalid` | Handshake failure. | A handshake that never completes times out and leaves the client transport invalid, with one stop callback carrying a `ChainFail` whose reason is `TimeOut`. | The fake network drops every handshake request and the manual clock crosses the effective timeout inherited from the inner request TTL. No server session exists. |
 
+### RRConverterAllocationTests (allocation probes)
+
+The probes run on the test thread with `GC.GetAllocatedBytesForCurrentThread()`, the manual pump
+(`startPumpThread: false`, `PumpForTests`), and the fake network's thread recording disabled. The
+reused reliable core's callback and dispatch threads are not measured. Under `DEBUG` the probes
+only assert that a measurement is non-negative and attach it to the assertion message; under
+`Release` they assert the zero idle gate and the absolute per-segment ceiling. The committed
+ceiling is 2140 bytes per segment: the first measured Release run reported 584, 953, 592, 831,
+1531, 622, and 1712 bytes for the gated probes below, and `min(4096, ceil(1712 * 1.25)) = 2140`.
+The initial ceiling was 4096 bytes; the large-frame emission is reported separately and is not
+part of the ceiling gate.
+
+| Test | Contract clause / behaviour | What it proves | Non-extractable notes |
+|---|---|---|---|
+| `IdleClientPump_WithHeldPollAndEmptyQueues_AllocatesNothing` | The idle converter pump allocates nothing. | After handshake acceptance, with exactly one poll held by the peer and the send, pre-handshake, inbound, and delivery-manager output queues empty, 100 manual pumps allocate 0 bytes. | The idle gate requires the held-poll state; the no-outstanding-poll state is not the measured idle path. The closure-free `PumpForTests` terminal deferral is load-bearing: an eagerly allocated closure display class would add a fixed per-pump allocation. Measured baseline: 0 bytes over 100 pumps. |
+| `IdleServerPump_WithHeldPollSessionAndEmptyQueues_AllocatesNothing` | The idle server pump allocates nothing. | With one live session, a held poll, and all four session queues empty, 100 manual pumps allocate 0 bytes; the hold deadline is not due and nothing is sent. | The no-session variant is not accepted for the zero gate. The scripted client's response count is sampled before and after to prove no keepalive was emitted. Measured baseline: 0 bytes over 100 pumps. |
+| `DeliveryReportInboundSegment_ClientPump_StaysUnderCeiling` | An inbound delivery report is processed without unbounded allocation. | One delivery-report-only inbound segment, followed by the replacement poll, stays under the committed per-segment ceiling. | The report is injected through the scripted peer's raw-response path and confirms no live delivery, so the client core's lazy callback thread is not started. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 584 bytes per segment. |
+| `DeliveryReportInboundSegment_ServerPump_StaysUnderCeiling` | A server inbound delivery report is processed without unbounded allocation. | One delivery-report-only data segment is confirmed and answered with a keepalive under the committed ceiling. | The report confirms no live delivery; the server core's dispatch thread is not measured. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 953 bytes per segment. |
+| `KeepaliveInboundSegment_ClientPump_StaysUnderCeiling` | A keepalive-only poll response is processed without unbounded allocation. | Processing the peer's poll keepalive and sending the replacement poll stays under the committed ceiling. | The keepalive is a control frame; the measurement includes the control parse and the replacement poll construction. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 592 bytes per segment. |
+| `KeepaliveInboundSegment_ServerPump_StaysUnderCeiling` | A server hold-expiry keepalive is produced without unbounded allocation. | The pump iteration that sends a keepalive for an expired held poll stays under the committed ceiling. | The manual clock advances by the hold interval each cycle; the poll itself is set up outside the measured region. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 831 bytes per segment. |
+| `SmallDataSegment_ClientPump_StaysUnderCeiling` | A small single-chunk data segment costs a bounded amount. | A 32-byte outer frame is packed into one delivery-managed chunk and sent through the inner transport under the committed ceiling. | The frame is queued outside the measured region; the previous delivery report is drained before each measured pump. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 1531 bytes per segment. |
+| `SmallDataSegment_ServerPump_StaysUnderCeiling` | A small single-chunk inbound data segment costs a bounded amount. | A 32-byte delivery-managed data segment is reassembled and answered on its own handle under the committed ceiling. | The server application holds the request handle, so the measured pump does not include an application response. Warm-up: 1000 segments; measurement: 100 segments. Measured baseline: 622 bytes per segment. |
+| `SteadyStateSmallPayload_TwoLinkPair_StaysUnderCeiling` | The steady-state converter path allocates a bounded amount per segment. | A 1000-segment warm-up and a 10000-segment small-payload run report bytes per segment under the committed ceiling, with every segment delivered in order and no outstanding chunk left. | The two-link pair returns a delivery report for every data segment, which bounds the in-flight window. The manual clock advances 200 ms per segment so a confirmed delivery is popped from the delivery manager's 5000-entry dispatcher instead of accumulating to its capacity. Measured baseline: 17120000 bytes for 10000 segments (1712 bytes per segment). |
+| `BurstAboveMaxOutstandingChunks_DefersSchedulingWithoutOverflow` | The outstanding-chunk cap bounds a burst. | Scheduling 600 single-chunk frames caps `OutstandingChunksForTests` at 512, leaves the remainder queued, reports no delivery failure, and the receiver accepts the whole window without a sort or deduplicator failure. | The cap is below the dispatcher's 5000-entry capacity and the receiver's 1024-entry deduplicator window, so no overflow is possible. The burst is not part of the allocation ceiling. |
+| `LargeFrame_IsReportedSeparatelyOutsideTheCeiling` | A large frame is measured but not gated. | A 4096-byte frame is fragmented, emitted, reassembled, and delivered; its emission allocation is reported for information only. | The measurement is outside the per-segment ceiling by design: it covers many chunks in one pump and includes the delivery manager's multi-chunk split and the converter's per-emission clone. Measured baseline: 77864 bytes for the 4096-byte frame emission. |
+
 ### Harness self-tests
 
 | Test | Contract clause / behaviour | What it proves | Non-extractable notes |
@@ -178,21 +204,23 @@ the list-count varint. The converter-owned implementation specification is a lat
 
 ## Planned
 
-| Missing test or gap | Owner | Reason |
-|---|---|---|
-| `Tests/Probes/` group: idle-pump and per-segment allocation probes | This layer | The probes need both wrappers and the direct manual-pump path; the group is created together with them and added to the README layout then. |
-
-The default-graph path selection for `RRUnreliable -> RRReliable` is covered by the loose
-`ConvertersGraphTests` fixture outside this suite; it is not part of this layer's coverage table.
+No allocation probe or group is outstanding. The default-graph path selection for
+`RRUnreliable -> RRReliable` is covered by the loose `ConvertersGraphTests` fixture outside this
+suite; it is not part of this layer's coverage table.
 
 ## Deferred by design
 
 - **Real carriers, real time, and real loss.** The protocol suite is pure codec and size math; it
   uses no clock, no timer, and no carrier. Retry timing and hold deadlines are exercised with a
   manual clock in the integration facet, never with real waits.
-- **Allocation measurement.** The protocol methods allocate by design on the control path; the
-  converter-owned allocation ceilings measure the pump, the link, and the wrappers, so they belong
-  to the allocation facet rather than to this layer's default tests.
+- **Allocation measurement of the reused core and the inner transport as separate subjects.** The
+  converter-owned allocation ceilings belong to the allocation facet and are recorded above. The
+  probes drive the manual pump on the test thread, so the reused reliable core's callback and
+  dispatch threads are not measured; the inner unreliable transport, the delivery manager, and the
+  sorter are measured only as part of the converter-owned path.
+- **The large-frame allocation.** A large frame is reported beside the probes but is not part of
+  the ceiling gate, because its cost is dominated by the delivery manager's multi-chunk split and
+  the per-emission clone rather than by a steady per-segment cost.
 - **The reusable reliable core and the inner unreliable transport.** Their behaviour is owned by
   their own suites. This suite asserts only the frame headers and delivery-manager limits that the
   converter's size math depends on.

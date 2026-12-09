@@ -94,6 +94,7 @@ namespace Pontifex.Converters
         private int _inFlightSegmentCount;
 
         private StopReason? _terminalReason;
+        private StopReason? _deferredTerminalReason;
 
         /// <summary>
         /// Initializes the client converter.
@@ -196,13 +197,19 @@ namespace Pontifex.Converters
             }
 
             DisposeLinkAndQueues();
-            _deferTerminal(() =>
+            _deferredTerminalReason = terminal;
+            _deferTerminal(RunDeferredTerminalForTests);
+        }
+
+        private void RunDeferredTerminalForTests()
+        {
+            StopReason? terminal = _deferredTerminalReason;
+            _deferredTerminalReason = null;
+
+            if (terminal != null && IsStarted && !_stopping)
             {
-                if (IsStarted && !_stopping)
-                {
-                    Fail(terminal, "converter failure");
-                }
-            });
+                Fail(terminal, "converter failure");
+            }
         }
 
         /// <inheritdoc/>
