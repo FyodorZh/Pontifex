@@ -33,8 +33,9 @@ endpoint implementation.
 `Pontifex/Utils/DeliveryManager` provides acking, retransmission, chunking/reassembly, duplicate
 suppression, ordered delivery (`DeliverySortingManager`), and retry exhaustion. `DeliverySorter`
 starts at `DeliveryId.Zero.Next` but overwrites that expected id with the first *received* id; the
-converter's anchored mode keeps the start id so a lost first frame leaves a gap instead of
-advancing the stream. Its transport side
+converter's anchored mode keeps the expected id equal to the supplied start id (so the manager
+passes `DeliveryId.Zero.Next` and the first DM delivery id `1` is accepted) and a lost first frame
+leaves a gap instead of advancing the stream. Its transport side
 (`ProcessIncoming` and `ProcessOutgoing`) **MUST** run on one thread per manager. `ScheduleDelivery`
 is the user side and releases its frame on every return, including failure. Its internal
 `SystemQueue<T>` is a plain `Queue<T>` and is not thread-safe.
@@ -73,8 +74,10 @@ require a `DeliveryManager` and a source session before the client is validated.
   `DeliverySorter` currently lets the first *received* delivery id redefine the expected base, so
   a lost first frame is skipped and its retransmission fails the sorter. The plan adds an optional
   `anchorToStartId` mode to `DeliverySorter` and `DeliverySortingManager` (default `false`,
-  preserving every existing caller) and the link uses `anchorToStartId: true`, so the expected base
-  stays `DeliveryId.Zero.Next` and a lost first frame is held until retransmitted. No other
+  preserving every existing caller). When anchored, `DeliverySorter._id` is the constructor's
+  `startId` itself instead of `startId.Next`; `DeliverySortingManager` passes
+  `DeliveryId.Zero.Next` (`1`), matching the `DeliveryManager`'s first published id, so a lost
+  first frame is held until retransmitted. The link uses `anchorToStartId: true`. No other
   `DeliveryManager` behaviour changes.
 - Inherit the outer `RequestTtl` from `inner.RequestTtl` and the outer `ResponseTtl` from
   `inner.ResponseTtl`. Do not add TTL configuration.
@@ -161,9 +164,13 @@ require a `DeliveryManager` and a source session before the client is validated.
 - `UnionDataList.Clone(ICollectablePool)` performs a shallow element clone whose byte arrays are
   reference-counted, and is the clone used by `DeliveryTask.Init`. Evidence:
   `Pontifex/Utils/DeliveryManager/DeliveryDispatcher.cs` and `UnionDataList.cs`.
-- `DeliverySorter` is constructed with `DeliveryId.Zero.Next` and currently overwrites the expected
-  id on the first push; `DeliverySorterTests.FirstPush_SetsExpectedId` pins that behaviour.
-  Evidence: `Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs` and
+- `DeliverySorter(DeliveryId startId)` currently assigns `_id = startId.Next` and overwrites it on
+  the first push; `DeliverySorterTests.FirstPush_SetsExpectedId` pins that behaviour. Anchored mode
+  assigns `_id = startId` and does not overwrite it. `DeliveryManager._nextId` starts at
+  `DeliveryId.Zero.Next` (`1`), and `DeliverySortingManager` passes `DeliveryId.Zero.Next` to the
+  sorter, so the anchored base is `1`. Evidence:
+  `Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs`,
+  `DeliverySortingManager.cs`, `DeliveryManager.cs`, and
   `Tests/Pontifex.Tests/DeliveryManager/Tests/DeliverySorterTests.cs`.
 - `IRRUnreliableClientTransport.Request` consumes the payload on every non-throwing return except
   `InvalidMessage`, where the buffer remains with the caller. Evidence: `RR/Specification.md`
@@ -216,8 +223,9 @@ unit-tested before any transport or link code exists.
 1. Capture the pre-change baseline **before any file is added or edited**: run
    `dotnet build Pontifex.sln -v minimal` on the clean tree and record the per-project warning
    counts and the full warning list, then run `dotnet test Pontifex.sln` and record the pass/fail
-   result. These two records are the baseline against which later stages compare. Do not change any
-   test.
+   result. These two records are the baseline against which later stages compare; record them in
+   the Stage 1 completion report returned to the orchestrator and reproduce them in the executor's
+   final Phase 5 report. Do not change any test.
 2. Create `Pontifex/Converters/RRUnreliable/Link/RRConverterProtocol.cs` in namespace
    `Pontifex.Converters` with:
    - `internal enum RRConverterControlKind : byte { HandshakeRequest = 0,
@@ -359,12 +367,14 @@ is covered by the allocation probes in Stage 7.
    `Pump`/`ProcessIncoming`, i.e. one thread. `onUserFrame` is invoked on that thread and must not
    block or call back into the link.
 2. Add the optional anchored mode: `DeliverySorter<TParcel>` gets
-   `bool anchorToStartId = false`; when true, the first push does not overwrite the expected id.
-   `DeliverySortingManager` gets the same optional parameter and passes it through. The default
-   preserves every existing caller. Add one anchored test to
-   `Tests/Pontifex.Tests/DeliveryManager/Tests/DeliverySorterTests.cs` (start id expected, a later
-   id held until the start id arrives, an older id after the base rejected) and record it in that
-   suite's `Coverage.md`.
+   `bool anchorToStartId = false`; when true, the constructor sets `_id = startId` (not
+   `startId.Next`) and the first push does not overwrite it. `DeliverySortingManager` gets the same
+   optional parameter and passes `DeliveryId.Zero.Next` to the sorter, so the anchored base is `1`.
+   The default preserves every existing caller. Add one anchored test to
+   `Tests/Pontifex.Tests/DeliveryManager/Tests/DeliverySorterTests.cs` (constructor with
+   `DeliveryId.Zero.Next`, id `1` accepted first, a later id held until `1` arrives, an older id
+   after the base rejected) and one manager-level or link-level test that the DM's first delivery
+   id `1` is accepted. Record both in their suites' `Coverage.md`.
 3. No `ConcurrentQueue`, no per-pump lists, no lambdas: use a pre-sized `Queue<UnionDataList>` and
    two reusable `IConsumer<UnionDataList>` adapter instances stored as fields.
 4. Create `Tests/Pontifex.Factory.Tests/RRConverter/Harness/LinkPairHarness.cs`: two
@@ -399,6 +409,8 @@ is covered by the allocation probes in Stage 7.
 - `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration" --logger "console;verbosity=detailed"` passes.
 - The same filter's run output reports `Total tests: N` with `N >= 1`, contains no `No test matches`
   line, and names the `RRConverterLinkTests` methods.
+- `dotnet test Tests/Pontifex.Tests/Pontifex.Tests.csproj --filter "TestCategory=DeliveryManager" --logger "console;verbosity=detailed"` passes and names the anchored sorter test.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.Converters" --logger "console;verbosity=detailed"` passes and names the raw converter tests.
 
 **Definition of done.** The link alone proves ordered, lossless, duplicate-free delivery, drops
 malformed packets without failing, reports permanent failure, and preserves the DM retransmission
@@ -422,7 +434,8 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - constructor `(IRRUnreliableClientTransport inner, IMemoryRental? memoryOverride,
      ILogger? loggerOverride, ITimerFactory? timerFactory, IDateTimeProvider? timeProvider,
      bool startPumpThread = true,
-     int handlerPoolCapacity = RRConverterProtocol.HandlerPoolCapacity)` passing
+     int handlerPoolCapacity = RRConverterProtocol.HandlerPoolCapacity,
+     Action<Action>? deferTerminal = null)` passing
      `inner.Name`, `inner.ServerEndPoint`, `inner.RequestTtl`,
      `loggerOverride ?? inner.Log`, `memoryOverride ?? inner.Memory`, and `timerFactory` to the
      base; store `timeProvider ?? UtcNowDateTimeProvider.Instance`; construct the link with
@@ -441,8 +454,12 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      `link.Clear()`, releases the pre-handshake, inbound, and **DM output** queues under their
      locks, clears the handler pool, and signals its exit. If the pump did not exit within the
      bound, `StopCarrier` logs and abandons the link and queues without touching them; this bounded
-     teardown leak is documented in the specification. The stopping thread never calls
-     `link.Clear()` or any other `DeliveryManager` method;
+     teardown leak is documented in the specification. In manual-pump mode
+     (`startPumpThread: false`) there is no pump exit to run the `finally`, so `StopCarrier`
+     performs the same `DisposeLinkAndQueues()` body synchronously on the calling thread after the
+     inner stop; the body is idempotent. `PumpForTests()` also runs `DisposeLinkAndQueues()` when
+     `_stopping` is set, so a test can drive the teardown explicitly. The stopping thread never
+     calls `link.Clear()` or any other `DeliveryManager` method in threaded mode;
    - `protected override SendResult SendFrame(UnionDataList frame)`: if not running, release the
      frame and return the appropriate `NotConnected`/`Error`; before handshake acceptance enqueue to
      the lock-protected pre-handshake queue (`SendQueueCapacity`, `BufferOverflow` on full; a frame
@@ -459,8 +476,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      handshake retry/deadline and the poll watchdog, reclaims handlers whose `IsBound` is false,
      and records a terminal reason on `RRConverterLinkStatus.Failed`. The pump never calls
      `Stop`; when `_stopping` is set it exits without a terminal action (the base `Stop` drives
-     the stop), and on a terminal failure it queues `Fail(reason, "converter failure")` on the
-     thread pool, so the stop path runs after the pump has exited and outside the lifecycle lock;
+     the stop), and on a terminal failure it queues `Fail(reason, "converter failure")` through
+     `deferTerminal` (default `ThreadPool.QueueUserWorkItem`; tests pass `work => work()` for an
+     inline deterministic action), so the stop path runs after the pump has exited and outside the
+     lifecycle lock;
    - handshake: use one dedicated `LinkRequestHandler` (`_handshakeHandler`) and one dedicated poll
      handler (`_pollHandler`), so neither consumes a data-pool slot; keep at most one handshake
      segment in flight; on retry call `Cancel()` on the previous handler, wait a bounded number of
@@ -508,7 +527,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      recording `IRRUnreliableRequestHandler` for the scripted peer. Add the file to the harness
      listing in `README.md`.
 3. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/RRUnreliableToRRReliableClientTests.cs` with
-   fixture `RRUnreliableToRRReliableClientTests` and `[Category("Factory.RRConverter")]`. Cover:
+   fixture `RRUnreliableToRRReliableClientTests` and `[Category("Factory.RRConverter")]`. The
+   fixture constructs the wrapper with `startPumpThread: false`, `handlerPoolCapacity: 1` where the
+   exhaustion case needs it, and `deferTerminal: work => work()` so a terminal failure runs inline
+   on the test thread after `PumpForTests()`. Cover:
    - handshake accepted before any outer frame; no outer callback before acceptance;
    - handshake retry after a lost request at exactly one retry interval, and repeated handshake
      loss for several intervals still reaches acceptance before the timeout without throwing;
@@ -534,7 +556,8 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      never throws or allocates a handler;
    - an inbound `Poll` keepalive is ignored and completes its owning segment;
    - stop schedules `Finish(Failed)` before `onStopped`, stops the inner first, and releases every
-     queued frame including the DM output queue, checked with a tracking `IMemoryRental`;
+     queued frame including the DM output queue, checked with a tracking `IMemoryRental`; after
+     `Stop`, call `PumpForTests()` once to run the manual-mode teardown before asserting release;
    - an inner stop invalidates the outer transport and invokes `onStopped`.
    Record every test in `Coverage.md`.
 4. Update `Coverage.md` and add the client wrapper contract link to `README.md`.
@@ -719,11 +742,12 @@ convert end-to-end over the fake inner network.
 
 1. Create `Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableConverter.cs` with
    `public sealed class RRUnreliableToRRReliableConverter : ITransportConverter`,
-   `From => TransportType.RRUnreliable`, `To => TransportType.RRReliable`, and `Convert` dispatching
-   an `IRRUnreliableClientTransport` to the client wrapper and an
-   `IRRUnreliableServerTransport` to the server wrapper; throw `ArgumentException` otherwise.
-   Mirror the raw converter's memory/logger override handling and pass `null` for the timer and
-   clock, `true` for `startPumpThread`.
+   `From => TransportType.RRUnreliable`, `To => TransportType.RRReliable`, and `Convert` returning a
+   factory that dispatches the produced `IRRUnreliableClientTransport` to the client wrapper and the
+   produced `IRRUnreliableServerTransport` to the server wrapper; the factory throws
+   `ArgumentException` when the produced transport is the wrong type. Mirror the raw converter's
+   memory/logger override handling and pass `null` for the timer and clock, `true` for
+   `startPumpThread`.
 2. Register the converter in the existing `ConvertersGraph.Default` initializer in
    `Pontifex/Converters/ConvertersGraph.cs`; do not assign the readonly field.
 3. Update `Tests/Pontifex.Factory.Tests/ConvertersGraphTests.cs`: add
@@ -747,7 +771,8 @@ convert end-to-end over the fake inner network.
    - the public converter drives the same fake pair end-to-end with the production pump and
      bounded events, proving role dispatch, the memory/logger overrides, and that the converted
      transports are the expected wrappers;
-   - the converter's `Convert` rejects a transport of the wrong type with `ArgumentException`;
+   - the converter's returned factory rejects a transport of the wrong type with
+     `ArgumentException` (`Assert.Throws<ArgumentException>(() => conversion())`);
    - a handshake failure leaves the transport invalid (`IsValid == false`).
    Record every test in `Coverage.md`.
 5. Update `Coverage.md` and add the converter contract link to `README.md`.
@@ -769,9 +794,10 @@ fake network proves request/response/finish, reject, cancel, TTLs, maximum-size 
 isolation, reaping and reconnect, wrong-type rejection, and failure invalidation.
 
 **Risks / notes.** The deterministic fake tests use the internal wrappers with
-`startPumpThread: false` and `PumpForTests`. One additional integration-category test drives the
-same fake pair through `new RRUnreliableToRRReliableConverter().Convert(...)` with the production
-pump and bounded events, proving the public dispatch, role wiring, and overrides.
+`startPumpThread: false`, `deferTerminal: work => work()`, and `PumpForTests`; after a stop they
+call `PumpForTests()` once to run the manual-mode teardown. One additional integration-category
+test drives the same fake pair through `new RRUnreliableToRRReliableConverter().Convert(...)` with
+the production pump and bounded events, proving the public dispatch, role wiring, and overrides.
 
 ### Stage 6 — Prove the converter on Direct
 
@@ -791,9 +817,9 @@ pump and bounded events, proving the public dispatch, role wiring, and overrides
    `[Category("Direct.RRConverter")]` and `[Category("Direct.RRConverter.Integration")]`:
    - instantiate the existing internal `RRUnreliableDirectServer` and
      `RRUnreliableDirectClient` (do not create them);
-   - create the inner transports, wrap both through
-     `new RRUnreliableToRRReliableConverter().Convert(...)`, initialize the converted server
-     handler, then start the converted server and the converted client;
+   - create the inner transports, obtain the factories from
+     `new RRUnreliableToRRReliableConverter().Convert(...)`, invoke each factory, initialize the
+     converted server handler, then start the converted server and the converted client;
    - assert two ordered responses and `Finish(Normal)`, then a client cancel producing
      `Finish(Canceled)`, then a stop producing `Finish(Failed)` for a pending request;
    - deliver a single-chunk few-KiB payload, not the full `MessageMaxByteSize`; multi-chunk
