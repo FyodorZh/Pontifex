@@ -239,14 +239,15 @@ unit-tested before any transport or link code exists.
      `MaxInFlightDataSegments = 4`, `HandlerPoolCapacity = 32`,
      `SendQueueCapacity = 1024`, `InboundQueueCapacity = 1024`,
      `OutboxCapacity = 1024`, `DmOutputQueueCapacity = 4096`,
+     `MaxOutstandingChunks = 2048`, `DmDispatcherCapacity = 5000`,
      `DeliveryRetryTimeoutMilliseconds = 30000`,
      `DeliveryRetryBaseIntervalMilliseconds = 100`;
    - `DmMessageMaxByteSize(int innerMessageMaxByteSize)` returning
-     `innerMessageMaxByteSize - 5`. The DM multi-chunk wire packet is
-     `fixed headers + array-length varint + chunk`; the fixed headers plus the list-count varint are
-     14 bytes, so a chunk of `messageMax - 14` emits `messageMax + varint` bytes. The `-5`
-     reservation covers the largest array-length varint and the count-prefix growth. DM packets'
-     first element is a `Bool` and they are sent as-is;
+     `innerMessageMaxByteSize - 5` and throwing below 64 (the minimum supported inner maximum).
+     The DM multi-chunk wire packet is `fixed headers + array-length varint + chunk`; the fixed
+     headers plus the list-count varint are 14 bytes, so a chunk of `messageMax - 14` emits
+     `messageMax + varint` bytes. The `-5` reservation covers the largest array-length varint and
+     the count-prefix growth. DM packets' first element is a `Bool` and they are sent as-is;
    - `OuterMessageMaxByteSize(int innerMessageMaxByteSize)` implementing
      `multiChunkMax = DmMessageMaxByteSize(inner) - 10 - 4`,
      `dmDeliveryMax = multiChunkMax * 255`, and
@@ -263,12 +264,13 @@ unit-tested before any transport or link code exists.
      `BuildPoll(ICollectablePool pool)` returning collectable `UnionDataList` instances from the
      supplied pool, so the transport's tracking pool sees every control frame;
    - `TryParseControl(UnionDataList frame, out RRConverterControlKind kind, out short version,
-     out string name, out int value, out string? text)` where `value` is the maximum for request and
-     accepted, `0` otherwise;
-   - `TryParseHandshakeRequest`, `TryParseHandshakeAccepted`, and `TryParseHandshakeReject` built on
-     `TryParseControl`. The parsers validate only element count, element types, and the text element;
-     they **do not** reject a foreign version or name. The client compares the echoed version and
-     name after a successful request, accepted, or reject parse.
+     out string name)` parses only the common prefix and does not consume the kind payload;
+   - `TryParseHandshakeRequest(frame, out int outerMax, out int requestTtlMs)`,
+     `TryParseHandshakeAccepted(frame, out int outerMax)`,
+     `TryParseHandshakeReject(frame, out string? text)`, and `TryParsePoll(frame)` each parse their
+     own payload after the common prefix. The parsers validate only element count, element types,
+     and the text element; they **do not** reject a foreign version or name. The client compares
+     the echoed version and name after a successful request, accepted, or reject parse.
    Layout: a physical payload is either a DM packet, whose first element is a `Bool`, or a control
    frame, whose first element is a `Short` version. A control frame is
    `[short version, array name, byte kind, ...]`. Request adds `int outerMax` and `int requestTtlMs`;
@@ -351,6 +353,16 @@ is covered by the allocation probes in Stage 7.
      a malformed packet is logged and dropped, never a link failure; the sorter delivers complete
      user frames through `onUserFrame` on this thread. `onUserFrame` takes ownership and must
      release the frame on every path; the link does not touch it after the callback returns;
+   - track outstanding dispatcher chunks. Compute `singleMax = dmMessageMax - 10` and
+     `multiMax = dmMessageMax - 14`; estimate a frame's chunks as `1` when its `GetDataSize()` is at
+     most `singleMax`, otherwise `min(255, ceil(size / multiMax))`. Keep a delivery-id map to
+     chunks and an `_outstandingChunks` counter updated on `ScheduleDelivery`, `Delivered`, and
+     `FailedToDeliver`. Before scheduling a frame, if
+     `_outstandingChunks + estimate > MaxOutstandingChunks`, stop draining and leave the frame
+     queued for the next pump. `MaxOutstandingChunks` is below `DmDispatcherCapacity`, so the
+     dispatcher never overflows. A `FailedToDeliver` is a per-delivery failure: log it and let the
+     outer request/response TTL report the outcome; it does **not** fail the link. A
+     `FailedToSort` or an output-queue overflow is a permanent link failure;
    - `RRConverterLinkStatus Pump(DateTime nowUtc, IConsumer<UnionDataList> dmPackets)`:
      pump-thread only; drain queued frames into `_dm.ScheduleDelivery` (the DM releases them on
      every return; a non-`Ok` result is a permanent link failure because the frame is already
@@ -370,7 +382,9 @@ is covered by the allocation probes in Stage 7.
    `bool anchorToStartId = false`; when true, the constructor sets `_id = startId` (not
    `startId.Next`) and the first push does not overwrite it. `DeliverySortingManager` gets the same
    optional parameter and passes `DeliveryId.Zero.Next` to the sorter, so the anchored base is `1`.
-   The default preserves every existing caller. Add one anchored test to
+   The default preserves every existing caller. Update
+   `Pontifex/Utils/DeliveryManager/how-it-works.md` to document the anchored mode alongside the
+   first-push behaviour. Add one anchored test to
    `Tests/Pontifex.Tests/DeliveryManager/Tests/DeliverySorterTests.cs` (constructor with
    `DeliveryId.Zero.Next`, id `1` accepted first, a later id held until `1` arrives, an older id
    after the base rejected) and one manager-level or link-level test that the DM's first delivery
@@ -393,7 +407,10 @@ is covered by the allocation probes in Stage 7.
    - duplicate suppression when the same DM packet is delivered twice;
    - out-of-order delivery held until the gap is filled;
    - fragmentation and reassembly of a frame larger than the DM single-chunk limit;
-   - permanent failure reported after all packets are dropped and the clock passes the retry budget;
+   - a burst larger than `MaxOutstandingChunks` defers scheduling and never overflows the
+     dispatcher; a `FailedToDeliver` does not fail the link, while a `FailedToSort` does;
+   - a dropped packet retried until the retry budget is exhausted reports a per-delivery failure
+     and the link stays `Ok`; a sorter gap reports `Failed`;
    - malformed DM packet dropped, followed by a valid packet that is still delivered;
    - a frame of exactly `OuterMessageMaxByteSize` is enqueued and delivered;
    - `Enqueue` on a full queue returns `BufferOverflow`, leaves the frame owned by the caller, and
@@ -476,21 +493,27 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      handshake retry/deadline and the poll watchdog, reclaims handlers whose `IsBound` is false,
      and records a terminal reason on `RRConverterLinkStatus.Failed`. The pump never calls
      `Stop`; when `_stopping` is set it exits without a terminal action (the base `Stop` drives
-     the stop), and on a terminal failure it queues `Fail(reason, "converter failure")` through
-     `deferTerminal` (default `ThreadPool.QueueUserWorkItem`; tests pass `work => work()` for an
-     inline deterministic action), so the stop path runs after the pump has exited and outside the
-     lifecycle lock;
+     the stop), and on a terminal failure it uses
+     `new TextFail(Name, "converter link failed")` as the cause and queues
+     `Fail(reason, "converter failure")` through `deferTerminal` (default
+     `ThreadPool.QueueUserWorkItem`; tests pass `work => work()` for an inline deterministic
+     action). The pump records the terminal reason, finishes or abandons the current iteration,
+     and only then invokes `deferTerminal`; it does not touch the link afterwards. `PumpForTests()`
+     returns immediately after invoking `deferTerminal`;
    - handshake: use one dedicated `LinkRequestHandler` (`_handshakeHandler`) and one dedicated poll
      handler (`_pollHandler`), so neither consumes a data-pool slot; keep at most one handshake
      segment in flight; on retry call `Cancel()` on the previous handler, wait a bounded number of
      pump iterations (at most `inner.RequestTtl`) until `IsBound` is false, then send again or defer
-     to a later iteration; retry every `HandshakeRetryMilliseconds`; the effective timeout is
+     to a later iteration; a non-`Ok` handshake send is retried on the next pump iteration; retry
+     every `HandshakeRetryMilliseconds`; the effective timeout is
      `Math.Min(HandshakeTimeoutMilliseconds, inner.RequestTtl.TotalMilliseconds)`; on expiry record
      `new TimeOut(Name)`. After every successful request, accepted, or reject parse, compare the
      echoed `version` and `name`; a mismatch records `new ProtocolMismatch(Name, text)`. On a
      reject with matching version and name record `new HandshakeRejected(Name, text)`; on an
      accepted frame whose `outerMax` differs from this transport's `MessageMaxByteSize` record
-     `new HandshakeRejected(Name, "capacity mismatch")`;
+     `new HandshakeRejected(Name, "capacity mismatch")`. After acceptance, a duplicate
+     `HandshakeAccepted` with matching version, name, and maximum is a no-op, and a
+     `HandshakeReject` is ignored; only the pre-acceptance path validates or terminates;
    - segment handlers: a fixed pool of
      `LinkRequestHandler : RRRequestHandler, IRRUnreliableRequestHandler` instances
      (`handlerPoolCapacity`), one per in-flight segment; `Response` checks the stopping flag under
@@ -516,9 +539,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - `ManualDateTimeProvider` and the existing `Pontifex.Utils.ManualTimerFactory`, sharing one
      clock so inner TTL expiry, handshake retry, and hold deadlines agree;
    - configurable drop, duplicate, and reorder policies per direction; all sends deliver on the
-     caller's thread; every request, response, and response-handle call records
-     `Environment.CurrentManagedThreadId`, and the tests assert the post-start calls run on the
-     wrapper's pump thread;
+     caller's thread; every outbound call (`inner.Request`, `IRRUnreliableResponse.Response`,
+     `SetMessageCount`) records `Environment.CurrentManagedThreadId`, and the tests assert those
+     calls run on the wrapper's pump thread. The inbound `Response` callback only enqueues and may
+     run on the carrier thread;
    - `ScriptedConverterServer : IRRUnreliableServerHandler` that parses the link protocol, answers
      `HandshakeRequest`, answers `Data` with a `Poll` keepalive, and holds a `Poll` until the test
      releases it; it owns an `RRConverterLink` so tests can inject downlink frames;
@@ -535,9 +559,11 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - handshake retry after a lost request at exactly one retry interval, and repeated handshake
      loss for several intervals still reaches acceptance before the timeout without throwing;
    - handshake timeout at exactly the deadline stops with a `ChainFail` whose `Reason` is `TimeOut`
-     and leaves `IsValid == false`;
+     and leaves `IsValid == false`; a link failure stops with a `ChainFail` whose `Reason` is
+     `TextFail`;
    - version/name mismatch stops with a `ChainFail` whose `Reason` is `ProtocolMismatch`; maximum
      mismatch stops with a `ChainFail` whose `Reason` is `HandshakeRejected`;
+   - a duplicated accepted response after acceptance is ignored and does not stop the transport;
    - a request issued before acceptance is drained from the pre-handshake queue and delivered in
      FIFO order;
    - a pre-handshake request older than `inner.RequestTtl` is released and never reaches the server;
@@ -593,9 +619,11 @@ answers every incoming segment with a valid downlink batch.
    `internal sealed class RRUnreliableToRRReliableServer : RRReliableServerTransport`:
    - constructor `(IRRUnreliableServerTransport inner, IMemoryRental? memoryOverride,
      ILogger? loggerOverride, ITimerFactory? timerFactory, IDateTimeProvider? timeProvider,
-     bool startPumpThread = true)` passing `inner.Name`, `inner.ResponseTtl`, the logger/memory, and
-     `timerFactory` to the base; store the clock; create the session registry. Each session stores
-     the `requestTtlMs` from the accepted handshake and uses it for `HoldMilliseconds`;
+     bool startPumpThread = true, Action<Action>? deferTerminal = null)` passing `inner.Name`,
+     `inner.ResponseTtl`, the logger/memory, and `timerFactory` to the base; store the clock and
+     `deferTerminal` (default `ThreadPool.QueueUserWorkItem`); create the session registry. Each
+     session stores the `requestTtlMs` from the accepted handshake and uses it for
+     `HoldMilliseconds`;
    - `public override int MessageMaxByteSize => RRConverterProtocol.OuterMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `protected override bool StartCarrier()`: `StartDispatch()`; `inner.Init(linkHandler)`;
      `inner.Start(reason => ThreadPool.QueueUserWorkItem(_ => { if (IsStarted && !_stopping)
@@ -608,10 +636,12 @@ answers every incoming segment with a valid downlink batch.
      thread. The pump's `finally` block owns the DM-touching teardown: it removes and disposes
      every session (releasing its inbox, uplink, and downlink queues, closing or abandoning its
      held handle, and closing every unprocessed inbox response handle), releases the
-     pending-handshake queue, calls `OnSessionClosed` for each session, and signals its exit. If
-     the pump did not exit within the bound, `StopCarrier` logs and abandons the state without
-     touching it; this bounded teardown leak is documented in the specification. `StopDispatch()`
-     runs after the wait;
+     pending-handshake queue, calls `OnSessionClosed` for each session, and signals its exit. In
+     manual-pump mode (`startPumpThread: false`) `StopCarrier` performs the same idempotent
+     `DisposeSessionsAndQueues()` body synchronously on the calling thread after the inner stop, and
+     `PumpForTests()` runs it when `_stopping` is set. If a threaded pump did not exit within the
+     bound, `StopCarrier` logs and abandons the state without touching it; this bounded teardown
+     leak is documented in the specification. `StopDispatch()` runs after the wait;
    - `protected override SendResult SendFrame(IEndPoint destination, UnionDataList frame)`:
      resolve the session under the registry lock; enqueue the frame into the session's **uplink**
      queue (`OutboxCapacity`), signal the pump, and return `Ok` or `BufferOverflow`. On every
@@ -639,13 +669,15 @@ answers every incoming segment with a valid downlink batch.
    - server pump thread: one `AutoResetEvent`, timed wait `HoldCheckPeriodMilliseconds`; each
      iteration drains the pending-handshake queue first (validate, reject, or create a session),
      copies session references into a reusable pre-sized list under the registry lock, then for
-     each session: drain the inbox; for each payload call `link.ProcessIncoming(payload)` when
-     `RRConverterProtocol.IsDmPacket(payload)` is true, otherwise answer it as a control; drain the
-     **uplink** queue into `link.Enqueue` (if it returns `BufferOverflow`, leave the head frame
-     queued and retry next iteration); call `link.Pump(now, downlinkConsumer)` into the
-     **downlink** queue (`DmOutputQueueCapacity`; release and let the DM retry when full); send a
-     downlink batch; check the hold deadline; and reap sessions idle beyond
-     `SessionIdleTimeoutMilliseconds`;
+     each session **classifies** the drained inbox: a DM packet calls `link.ProcessIncoming`; a
+     Data segment records its response handle as the current data handle; a Poll is moved into the
+     session's single held-poll slot, answering and releasing any previously held poll with a
+     keepalive. It then drains the **uplink** queue into `link.Enqueue` (if it returns
+     `BufferOverflow`, leave the head frame queued and retry next iteration), calls
+     `link.Pump(now, downlinkConsumer)` into the **downlink** queue (`DmOutputQueueCapacity`;
+     release and let the DM retry when full), and only after `link.Pump` produces the batch or
+     keepalive according to the batch-routing rule; finally it checks the hold deadline and reaps
+     sessions idle beyond `SessionIdleTimeoutMilliseconds`;
    - batch routing: a **Data** segment is always answered on its own response handle: send the
      available downlink batch, or one `Poll` keepalive when the downlink queue is empty. A **Poll**
      segment is answered immediately when the downlink queue is non-empty; otherwise it is held
@@ -877,8 +909,11 @@ convert → `Init` the converted server → start.
    - a 1000-segment warm-up followed by a 10000-segment steady-state small-payload run reports
      bytes per segment and asserts the same absolute ceiling. Drive the two-link pair so delivery
      reports bound the in-flight window, or measure inbound-only segments; a single outbound-only
-     link would hit the DM's 5000-delivery dispatcher capacity. A large-frame measurement is
-     reported separately and is not part of the ceiling gate.
+     link would hit the DM's 5000-delivery dispatcher capacity.
+   - a burst probe schedules more than `MaxOutstandingChunks` worth of frames, asserts the link
+     defers scheduling instead of overflowing the dispatcher, and asserts the outstanding-chunk
+     count stays at or below the cap.
+   - a large-frame measurement is reported separately and is not part of the ceiling gate.
    Under `#if DEBUG`, assert only that the measured values are non-negative and attach them, so the
    solution-wide Debug run stays deterministic; under `#else`, assert the zero and ceiling values.
 2. Update `Tests/Pontifex.Factory.Tests/RRConverter/README.md` (groups, categories, run commands,
@@ -937,8 +972,10 @@ complete, and the full affected test set is green.
      maximum, per-session server failure, long-poll hold, malformed-packet drop, inbound-queue drop,
      pre-handshake abandonment, endpoint identity as session identity (a new client that reuses a
      live endpoint is treated as a handshake retry and must be reaped first to start a fresh
-     session), `ChainFail`-wrapped terminal reasons, the `DeliveryManager` 16-bit delivery-id wrap,
-     and the reliable session 65,536-id completed-window limit;
+     session), local capacity exhaustion (`FailedToDeliver` drops one delivery and the outer
+     request/response TTL reports the outcome; it does not fail the link), `ChainFail`-wrapped
+     terminal reasons, the `DeliveryManager` 16-bit delivery-id wrap, and the reliable session
+     65,536-id completed-window limit;
    - `8 Implementation-defined choices`: every open area of the reliable type and the shared RR
      specification, with the converter's choice, including allocation strategy, the per-emission
      clone, and the DM/inner/core inclusion in the measured budget;
