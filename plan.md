@@ -77,10 +77,11 @@ require a `DeliveryManager` and a source session before the client is validated.
   queue, an outbox drain, or a held inner response handle.
 - **Allocation discipline.** "Converter-owned" is a design rule: code under
   `Pontifex/Converters/RRUnreliable/` must not allocate in the steady state except the single
-  per-emission `UnionDataList` clone required to protect the DM retransmission buffer. The measured
-  quantity is the whole called path, so probes also include `DeliveryManager`,
-  `DeliverySortingManager`, `UnionDataList` pooling, the wrapped inner transport, the reused
-  `RRReliable` core, and `ITimerFactory`. The converter-owned rule means:
+  per-emission `UnionDataList` clone required to protect the DM retransmission buffer and the
+  control-frame construction/parsing used by polls and handshakes. The measured quantity is the
+  whole called path, so probes also include `DeliveryManager`, `DeliverySortingManager`,
+  `UnionDataList` pooling, the wrapped inner transport, the reused `RRReliable` core, and
+  `ITimerFactory`. The converter-owned rule means:
   - no lambdas, closures, `params` arrays, LINQ, boxing, or `string` formatting on a success path;
   - no `ConcurrentQueue<T>` or per-item linked nodes; use pre-sized `Queue<T>` instances owned by the
     pump thread, and lock-protected queues only at the producer boundaries;
@@ -147,8 +148,13 @@ require a `DeliveryManager` and a source session before the client is validated.
   `reason => { if (IsStarted) Stop(reason); }`. Evidence: `ITransport.cs` and
   `RawUnreliableToRawReliableClient.cs`.
 - `AnyTransport.Stop(StopReason?)` performs a normal terminal transition and leaves `IsValid` true;
-  `AnyTransport.Fail(StopReason, string)` invalidates the transport. Evidence:
-  `Pontifex/Implementations/AnyTransport.cs`.
+  `AnyTransport.Fail(StopReason, string)` invalidates the transport and wraps the cause in a
+  `ChainFail`, whose `Reason` is the original `StopReason`. Evidence:
+  `Pontifex/Implementations/AnyTransport.cs` and `Pontifex/Abstractions/StopReason/StopReasons.cs`.
+- The link's `onUserFrame` callback takes ownership of the frame and must release it on every path;
+  the link does not release it after the callback. The link's `dmPackets.Put` consumes the clone on
+  every return. Evidence: the outer reliable core releases every inbound frame on every path;
+  `DeliveryManager` transfers the clone to the consumer.
 - `RRReliableClientTransport.PumpGateForTests` and `ScheduledTerminalCount` are internal test seams
   available to the suite. Evidence: `Pontifex/Implementations/RR/Reliable/RRReliableClientTransport.cs`.
 - `Tests/Pontifex.Factory.Tests` can see `Pontifex` internals. Evidence: the `InternalsVisibleTo`
@@ -205,16 +211,18 @@ unit-tested before any transport or link code exists.
      serverResponseTtlMs) / 2))`; throw only when either TTL is non-positive;
    - `bool IsDmPacket(UnionDataList frame)` returning `true` when the first element exists and is
      `UnionDataType.Bool`;
-   - `BuildHandshakeRequest(int outerMessageMax, int requestTtlMs)`,
-     `BuildHandshakeAccepted(int outerMessageMax)`, `BuildHandshakeReject(string? text)`, and
-     `BuildPoll()` returning `MemoryRental.Shared` collectable `UnionDataList` instances;
+   - `BuildHandshakeRequest(ICollectablePool pool, int outerMessageMax, int requestTtlMs)`,
+     `BuildHandshakeAccepted(ICollectablePool pool, int outerMessageMax)`,
+     `BuildHandshakeReject(ICollectablePool pool, string? text)`, and
+     `BuildPoll(ICollectablePool pool)` returning collectable `UnionDataList` instances from the
+     supplied pool, so the transport's tracking pool sees every control frame;
    - `TryParseControl(UnionDataList frame, out RRConverterControlKind kind, out short version,
      out string name, out int value, out string? text)` where `value` is the maximum for request and
      accepted, `0` otherwise;
    - `TryParseHandshakeRequest`, `TryParseHandshakeAccepted`, and `TryParseHandshakeReject` built on
-     `TryParseControl`. The reject parser validates only element count, element types, and the text
-     element; it **does not** reject a foreign version or name. The client compares the echoed
-     version and name after a successful parse.
+     `TryParseControl`. The parsers validate only element count, element types, and the text element;
+     they **do not** reject a foreign version or name. The client compares the echoed version and
+     name after a successful request, accepted, or reject parse.
    Layout: a physical payload is either a DM packet, whose first element is a `Bool`, or a control
    frame, whose first element is a `Short` version. A control frame is
    `[short version, array name, byte kind, ...]`. Request adds `int outerMax` and `int requestTtlMs`;
@@ -223,9 +231,11 @@ unit-tested before any transport or link code exists.
 2. Create the main suite `Tests/Pontifex.Factory.Tests/RRConverter/` with `README.md` declaring a
    **Test Suit**, the root subject `RRUnreliableToRRReliableConverter` plus the tightly coupled
    internals (`RRConverterProtocol`, `RRConverterLink`, the client and server wrappers), one root
-   layer, the layer table, directory layout (including the `Tests/Probes/` group), categories
-   `Factory.RRConverter` and `Factory.RRConverter.Allocation`, run and filter commands, how to add
-   tests, out-of-scope list, and a link to `Tests/RULES.md`. Include the rationale, the current
+   layer, the layer table, directory layout, categories `Factory.RRConverter`,
+   `Factory.RRConverter.Allocation`, and `Factory.RRConverter.Integration`, run and filter
+   commands, how to add tests, out-of-scope list, and a link to `Tests/RULES.md`. The
+   `Tests/Probes/` and `Tests/Integration/` groups are recorded under `Coverage.md ## Planned`
+   until the stages that create them add them to the README layout. Include the rationale, the current
    contract references, layer naming, and a link to `Coverage.md` required by README-02, README-05,
    README-07, and README-10. Create `Coverage.md` with the covered-tests table, `## Planned`, and
    `## Deferred by design`.
@@ -239,25 +249,27 @@ unit-tested before any transport or link code exists.
      `DeliveryManager.DeliveryMaxByteSize` of a DM built with `DmMessageMaxByteSize(innerMax)`; a
      frame of `dm.DeliveryMaxByteSize` is accepted by the DM and one byte larger returns
      `MessageTooBig`;
-   - a DM packet of exactly `DmMessageMaxByteSize(inner)` is accepted by the inner transport contract
-     (its `MessageMaxByteSize` excludes headers);
    - hold values below, at, and above the 5000 ms cap, including a 200 ms TTL where the hold is
      100 ms, and no throw for a 1 ms TTL;
    - the handshake retry and timeout constants are positive and ordered;
    - `OuterMessageMaxByteSize` below 1 throws.
    Record every test in `Coverage.md`.
-4. Run the existing full test suite once and record the baseline result in the stage completion
-   report so later pre-existing-failure claims have evidence. Do not change any test.
+4. Capture the baseline: run `dotnet build Pontifex.sln -v minimal` on the clean tree and record the
+   per-project warning counts and the full warning list in the stage completion report; then run the
+   existing full test suite once and record the pass/fail result. These two records are the baseline
+   against which later stages compare. Do not change any test.
 
 **Verification.**
 
 - `dotnet build Pontifex/Pontifex.csproj -v minimal` succeeds with 0 warnings.
 - `dotnet build Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj -v minimal` succeeds.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet build Pontifex.sln -v minimal` succeeds; its warning counts and warning list are recorded.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
 - `dotnet test Pontifex.sln` runs to completion and its result is recorded.
 
 **Definition of done.** The protocol compiles, its tests pass, every constant used by later stages is
-defined, the size boundary is proven at the DM maximum, and the baseline test result is recorded.
+defined, the size boundary is proven at the DM maximum, and both baseline records (build warnings and
+test result) exist.
 
 **Risks / notes.** DM and control payloads are distinguished by the first element type; a payload
 with any other first element is malformed. `RRReliableFrame.MaxOverheadBytes` is internal; the
@@ -266,8 +278,8 @@ converter is in the same assembly. Do not duplicate `RRUnreliableFrame` constant
 ### Stage 2 — Implement the delivery link core
 
 **Objective.** A transport-independent, pump-thread-confined link turns queued outer frames into
-ordered, deduplicated, retransmitted DM packets and delivers ordered user frames without allocating
-on its idle path.
+ordered, deduplicated, retransmitted DM packets and delivers ordered user frames. Its idle pump path
+is covered by the allocation probes in Stage 7.
 
 **Inputs.** Stage 1 constants.
 
@@ -288,15 +300,17 @@ on its idle path.
      success the link owns the frame, on `BufferOverflow` the caller still owns and releases it;
    - `void ProcessIncoming(UnionDataList dmPacket)`: pump-thread only; call `_dm.ProcessIncoming`;
      a malformed packet is logged and dropped, never a link failure; the sorter delivers complete
-     user frames through `onUserFrame` on this thread;
+     user frames through `onUserFrame` on this thread. `onUserFrame` takes ownership and must
+     release the frame on every path; the link does not touch it after the callback returns;
    - `RRConverterLinkStatus Pump(DateTime nowUtc, IConsumer<UnionDataList> dmPackets)`:
      pump-thread only; drain queued frames into `_dm.ScheduleDelivery` (the DM releases them on
      every return; a non-`Ok` result is a permanent link failure because the frame is already
      released), call `_dm.ProcessOutgoing` with a link-owned reusable consumer. For every emitted
      packet the consumer clones it with `packet.Clone(memory.CollectablePool)`, releases the DM's
-     retained reference, and forwards the clone to `dmPackets`. The clone is the only
-     converter-owned allocation on the emission path. Return `Failed` after a permanent sorter,
-     dispatcher, or schedule failure;
+     retained reference, and forwards the clone to `dmPackets`. `dmPackets.Put` consumes the clone
+     on every return. The clone is the only converter-owned allocation on the emission path.
+     Subscribe to `_dm.FailedToDeliver` and `_sorting.FailedToSort`; either sets the failure flag.
+     Return `Failed` after a permanent sorter, dispatcher, or schedule failure;
    - `void Clear()`: release the queued frames, clear the sorter and DM, and mark the link cleared;
    - `internal int QueuedFrameCountForTests` and `internal bool IsFailedForTests`, no other test
      seams.
@@ -312,8 +326,10 @@ on its idle path.
 4. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/RRConverterLinkTests.cs` with fixture
    `RRConverterLinkTests` and `[Category("Factory.RRConverter")]`. Cover:
    - single-frame delivery and ordered delivery of two frames;
-   - retransmission after a dropped packet when the clock advances past the retry delay, with the
-     retransmitted packet equal to the original (the clone protects the DM buffer);
+   - retransmission after a dropped packet when the clock advances past the retry delay. The harness
+     delivery consumer prepends one dummy element to every received packet, simulating the carrier's
+     in-place framing, and the test asserts that the second emission still contains exactly one DM
+     packet with the original contents (the clone protects the DM buffer);
    - duplicate suppression when the same DM packet is delivered twice;
    - out-of-order delivery held until the gap is filled;
    - fragmentation and reassembly of a frame larger than the DM single-chunk limit;
@@ -327,7 +343,7 @@ on its idle path.
 **Verification.**
 
 - `dotnet build Pontifex/Pontifex.csproj -v minimal` succeeds with 0 warnings.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
 
 **Definition of done.** The link alone proves ordered, lossless, duplicate-free delivery, drops
 malformed packets without failing, reports permanent failure, and preserves the DM retransmission
@@ -369,10 +385,12 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      older than `inner.RequestTtl` is released and never sent); after acceptance call
      `link.Enqueue`; return the link's result; on a non-`Ok` result the wrapper releases the frame;
    - pump thread: `AutoResetEvent` with a timed wait of `PumpPeriodMilliseconds`; each iteration
-     swaps and drains the lock-protected inbound queue, handles control frames, drains the
-     pre-handshake queue into the link after acceptance (if `link.Enqueue` returns `BufferOverflow`,
-     leaves the head frame queued and retries next iteration), pumps the link into a pre-sized DM
-     output queue, sends `Data` segments for queued DM packets up to
+     swaps and drains the lock-protected inbound queue. For each payload, call
+     `link.ProcessIncoming(payload)` when `RRConverterProtocol.IsDmPacket(payload)` is true (the DM
+     releases it); otherwise parse and handle it as a control frame. Then drain the pre-handshake
+     queue into the link after acceptance (if `link.Enqueue` returns `BufferOverflow`, leave the head
+     frame queued and retry next iteration), pump the link into a pre-sized DM output queue, send
+     `Data` segments for queued DM packets up to
      `MaxInFlightDataSegments`, ensures exactly one `Poll` segment is outstanding, checks the
      handshake retry/deadline and the poll watchdog, reclaims handlers whose `IsBound` is false,
      and records a terminal reason on `RRConverterLinkStatus.Failed`. The pump never calls
@@ -384,9 +402,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      segment in flight; on retry call `Cancel()` on the previous handler, wait until `IsBound` is
      false, then send again; retry every `HandshakeRetryMilliseconds`; the effective timeout is
      `Math.Min(HandshakeTimeoutMilliseconds, inner.RequestTtl.TotalMilliseconds)`; on expiry record
-     `new TimeOut(Name)`; on a reject with a different version or name record
-     `new ProtocolMismatch(Name, text)`, otherwise record `new HandshakeRejected(Name, text)`; on
-     an accepted frame whose `outerMax` differs from this transport's `MessageMaxByteSize` record
+     `new TimeOut(Name)`. After every successful request, accepted, or reject parse, compare the
+     echoed `version` and `name`; a mismatch records `new ProtocolMismatch(Name, text)`. On a
+     reject with matching version and name record `new HandshakeRejected(Name, text)`; on an
+     accepted frame whose `outerMax` differs from this transport's `MessageMaxByteSize` record
      `new HandshakeRejected(Name, "capacity mismatch")`;
    - segment handlers: a fixed pool of
      `LinkRequestHandler : RRRequestHandler, IRRUnreliableRequestHandler` instances
@@ -401,8 +420,8 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - a data segment whose inner request is lost is reclaimed after `inner.RequestTtl`; the DM
      retransmits its packet in a new segment;
    - `internal void PumpForTests()` runs one pump iteration synchronously;
-   - `internal int InFlightSegmentCountForTests` and `internal bool HandshakeAcceptedForTests` expose
-     only what tests must observe.
+   - `internal int InFlightSegmentCountForTests`, `internal int OutstandingPollCountForTests`, and
+     `internal bool HandshakeAcceptedForTests` expose only what tests must observe.
 2. Create `Tests/Pontifex.Factory.Tests/RRConverter/Harness/FakeRRUnreliableNetwork.cs` with:
    - `FakeRRUnreliableClient : RRUnreliableClientTransport` and
      `FakeRRUnreliableServer : RRUnreliableServerTransport` over a synchronous in-process carrier,
@@ -418,9 +437,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - handshake accepted before any outer frame; no outer callback before acceptance;
    - handshake retry after a lost request at exactly one retry interval, and repeated handshake
      loss for several intervals still reaches acceptance before the timeout without throwing;
-   - handshake timeout at exactly the deadline stops with `TimeOut` and leaves `IsValid == false`;
-   - version/name mismatch stops with `ProtocolMismatch`; maximum mismatch stops with
-     `HandshakeRejected`;
+   - handshake timeout at exactly the deadline stops with a `ChainFail` whose `Reason` is `TimeOut`
+     and leaves `IsValid == false`;
+   - version/name mismatch stops with a `ChainFail` whose `Reason` is `ProtocolMismatch`; maximum
+     mismatch stops with a `ChainFail` whose `Reason` is `HandshakeRejected`;
    - a request issued before acceptance is drained from the pre-handshake queue and delivered in
      FIFO order;
    - a pre-handshake request older than `inner.RequestTtl` is released and never reaches the server;
@@ -429,6 +449,7 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      `PumpGateForTests` and bounded events to observe callbacks deterministically;
    - a lost poll is replaced after the watchdog deadline by cancelling the old handler;
    - a held poll timeout produces a keepalive and a replacement poll;
+   - `OutstandingPollCountForTests` never exceeds one across idle, active, and loss scenarios;
    - a dropped data segment, a rejected data segment, and repeated data loss all recover through
      handler reclamation and DM retransmission; `InFlightSegmentCountForTests` never exceeds
      `MaxInFlightDataSegments`;
@@ -441,7 +462,7 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
 **Verification.**
 
 - `dotnet build Pontifex/Pontifex.csproj -v minimal` succeeds with 0 warnings.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
 
 **Definition of done.** The client wrapper accepts reliable requests, performs the handshake,
 maintains the long poll, delivers downlink frames, recovers from lost and rejected segments, and
@@ -477,8 +498,10 @@ answers every incoming segment with a valid downlink batch.
      `startPumpThread` is false;
    - `protected override void StopCarrier(StopReason reason)`: set a stopping flag; stop the inner
      first; signal and join the pump thread unless the current thread is the pump thread; then
-     remove and dispose every session (release its uplink and downlink queues and close or abandon
-     its held handle), and `StopDispatch()`;
+     remove and dispose every session (release its inbox, uplink, and downlink queues, close or
+     abandon its held handle, and close every unprocessed inbox response handle), release the
+     pending-handshake queue (release each request and close each response handle), and
+     `StopDispatch()`;
    - `protected override SendResult SendFrame(IEndPoint destination, UnionDataList frame)`:
      resolve the session under the registry lock; enqueue the frame into the session's **uplink**
      queue (`OutboxCapacity`), signal the pump, and return `Ok` or `BufferOverflow`. On every
@@ -486,25 +509,30 @@ answers every incoming segment with a valid downlink batch.
      frame when the session is gone;
    - `linkHandler.OnRequested(client, request, response)`: if the transport is stopping, release
      the request and return `false`. Otherwise parse the first element. A `Short` control frame is
-     handled as follows: a handshake request creates the session when missing and is enqueued for
-     the pump; a poll is enqueued with the response handle; a malformed control releases the
-     request and returns `false`. A `Bool` DM packet is enqueued with the response handle into an
-     existing session; a missing session releases the request and returns `false`. If the inbox is
-     full, release the request and return `false`. Never touch the `DeliveryManager` on this
-     thread;
-   - server-side handshake validation, performed on the pump: parse the control frame; compare
-     `version` then `name` then `outerMax` against this transport's values and validate
-     `requestTtlMs > 0`. On failure send `HandshakeReject` with the fixed texts
+     handled as follows: a handshake request is enqueued with the response handle into the
+     **pending-handshake** queue (`InboundQueueCapacity`); a poll requires an existing session and
+     is enqueued with the response handle, otherwise the request is released and `false` is
+     returned; a malformed control releases the request and returns `false`. A `Bool` DM packet is
+     enqueued with the response handle into an existing session; a missing session releases the
+     request and returns `false`. If the target queue is full, release the request and return
+     `false`. `OnRequested` never creates a session, never touches the `DeliveryManager`, and never
+     builds a control frame;
+   - server-side handshake validation, performed on the pump before a session exists: parse the
+     pending handshake; compare `version` then `name` then `outerMax` against this transport's
+     values and validate `requestTtlMs > 0`. On failure send `HandshakeReject` with the fixed texts
      `"version mismatch"`, `"name mismatch"`, `"capacity mismatch"`, or `"invalid request ttl"`,
-     release the request, and do not create a session. On success send `HandshakeAccepted` and
-     store `requestTtlMs` in the session;
+     release the request, close the response handle, and do not create a session. On success create
+     the session and its link, send `HandshakeAccepted`, and store `requestTtlMs` in the session;
    - server pump thread: one `AutoResetEvent`, timed wait `HoldCheckPeriodMilliseconds`; each
-     iteration copies session references into a reusable pre-sized list under the registry lock,
-     then for each session: drain the inbox; handle controls and DM packets; drain the **uplink**
-     queue into `link.Enqueue` (if it returns `BufferOverflow`, leave the head frame queued and
-     retry next iteration); call `link.Pump(now, downlinkConsumer)` into the **downlink** queue
-     (`DmOutputQueueCapacity`; release and let the DM retry when full); send a downlink batch; check
-     the hold deadline; and reap sessions idle beyond `SessionIdleTimeoutMilliseconds`;
+     iteration drains the pending-handshake queue first (validate, reject, or create a session),
+     copies session references into a reusable pre-sized list under the registry lock, then for
+     each session: drain the inbox; for each payload call `link.ProcessIncoming(payload)` when
+     `RRConverterProtocol.IsDmPacket(payload)` is true, otherwise answer it as a control; drain the
+     **uplink** queue into `link.Enqueue` (if it returns `BufferOverflow`, leave the head frame
+     queued and retry next iteration); call `link.Pump(now, downlinkConsumer)` into the
+     **downlink** queue (`DmOutputQueueCapacity`; release and let the DM retry when full); send a
+     downlink batch; check the hold deadline; and reap sessions idle beyond
+     `SessionIdleTimeoutMilliseconds`;
    - batch routing: a **Data** segment is always answered on its own response handle: send the
      available downlink batch, or one `Poll` keepalive when the downlink queue is empty. A **Poll**
      segment is answered immediately when the downlink queue is non-empty; otherwise it is held
@@ -522,17 +550,22 @@ answers every incoming segment with a valid downlink batch.
      casting to `RRUnreliableResponse` and calling `Close()` when possible, otherwise abandoning
      it to its TTL;
    - failure rule: `RRConverterLinkStatus.Failed` closes the affected converter session, removes it
-     from the registry, disposes its link/queues/handle, and calls `OnSessionClosed(source)`; the
-     other sessions keep running;
+     from the registry, disposes its inbox/uplink/downlink queues, link, and handle, and calls
+     `OnSessionClosed(source)`; the other sessions keep running;
    - reaping calls `OnSessionClosed(source)` after removing and disposing the converter session;
    - `internal void PumpForTests()` runs one pump iteration synchronously;
+   - `internal int SessionCountForTests` exposes the registry count for the no-session assertions;
    - no per-segment timer, no per-session pump thread, no server-global mutable batch array: the
      pump thread owns one reusable batch array and reuses it for every session.
-2. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/RRUnreliableToRRReliableServerTests.cs` with
-   fixture `RRUnreliableToRRReliableServerTests` and `[Category("Factory.RRConverter")]`. Cover:
+2. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/Integration/RRUnreliableToRRReliableServerTests.cs`
+   with fixture `RRUnreliableToRRReliableServerTests` and both
+   `[Category("Factory.RRConverter")]` and `[Category("Factory.RRConverter.Integration")]`; these
+   tests use the reused core's dispatch thread and are a declared integration facet. Cover:
    - server `Init`/`Start`/`Stop` lifecycle and failed start with no callbacks;
    - server handshake validation: wrong version, wrong name, capacity mismatch, invalid TTL, and a
-     malformed control frame each produce a reject and no session;
+     malformed control frame each produce a reject and no session (`SessionCountForTests == 0`);
+   - a poll or DM packet without an existing session is rejected without creating one;
+   - a poll after reaping is rejected without creating a session;
    - a full uplink queue returns `BufferOverflow` to the application's `Response`, releases the
      frame, and a later response after the queue drains returns `Ok`;
    - downlink batching uses `SetMessageCount` and delivers two ordered responses;
@@ -549,16 +582,19 @@ answers every incoming segment with a valid downlink batch.
    - a permanent link failure closes only the affected session;
    - a full inbox rejects the segment, releases the request, and the client retries;
    - ownership: every inbound/outbound payload is released exactly once on success, drop, and stop
-     paths, checked with a tracking `IMemoryRental` passed through `memoryOverride`;
+     paths, including an unprocessed inbox entry at stop, checked with a tracking `IMemoryRental`
+     passed through `memoryOverride`;
    - an inner stop invalidates the outer transport and invokes `onStopped`.
    Record every test in `Coverage.md`.
-3. Update `Coverage.md` and add the server wrapper contract link to `README.md`.
+3. Update `Coverage.md` and add the server wrapper contract link and the `Tests/Integration/` group
+   to `README.md`.
 
 **Verification.**
 
 - `dotnet build Pontifex.sln -v minimal` succeeds without new warnings compared with the Stage 1
   baseline.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter.Integration&TestCategory!=Factory.RRConverter.Allocation"` passes.
 
 **Definition of done.** The server wrapper starts and stops, validates handshakes, separates uplink
 and downlink, answers every data segment, batches with a valid message count, holds and replaces
@@ -592,8 +628,10 @@ convert end-to-end over the fake inner network.
    `Default_HasSingleConversionFromRRUnreliableToRRReliable` (path true, length 1),
    `Default_TryConvert_FromRRUnreliableToRRReliable_ReturnsAConverter`, and
    `Default_StillHasNoPathFromRRUnreliableToRawReliable`; keep every existing test unchanged.
-4. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/RRUnreliableToRRReliableTests.cs` with
-   fixture `RRUnreliableToRRReliableTests` and `[Category("Factory.RRConverter")]`. Cover:
+4. Add `Tests/Pontifex.Factory.Tests/RRConverter/Tests/Integration/RRUnreliableToRRReliableTests.cs`
+   with fixture `RRUnreliableToRRReliableTests` and both `[Category("Factory.RRConverter")]` and
+   `[Category("Factory.RRConverter.Integration")]` because the reused server dispatch thread and
+   the end-to-end flow are an integration facet. Cover:
    - end-to-end request, two ordered responses, `Finish(Normal)`;
    - `Reject` produces `Finish(Rejected)`;
    - cancel produces one `Finish(Canceled)` and later server handle calls return `Error`;
@@ -612,7 +650,8 @@ convert end-to-end over the fake inner network.
 
 - `dotnet build Pontifex.sln -v minimal` succeeds without new warnings compared with the Stage 1
   baseline.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter.Integration&TestCategory!=Factory.RRConverter.Allocation"` passes.
 - `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~ConvertersGraphTests"` passes.
 
 **Definition of done.** The default graph exposes `RRUnreliable -> RRReliable`, and the end-to-end
@@ -670,14 +709,18 @@ convert → `Init` the converted server → start.
    Cover:
    - an idle client pump and an idle server pump allocate exactly zero bytes after warm-up, measured
      with `GC.GetAllocatedBytesForCurrentThread()` on the test thread using the manual pump
-     (`startPumpThread: false`, `PumpForTests`);
-   - a delivery-report-only inbound segment, a keepalive-only poll/response, and a data segment each
-     report bytes per segment; assert each is at or below the absolute ceiling committed in the test
-     source (start at 4096 bytes per segment, including the per-emission clone; lower it only with a
+     (`startPumpThread: false`, `PumpForTests`). Idle means exactly one poll is already outstanding,
+     the send, pre-handshake, inbound, and DM-output queues are empty, and no handshake, poll, or
+     hold deadline is due;
+   - a delivery-report-only inbound segment, a keepalive-only poll/response, and a small
+     single-chunk data segment (32 bytes of payload) each report bytes per segment; assert each is
+     at or below the absolute ceiling committed in the test source (start at 4096 bytes per
+     segment, including the per-emission clone and control-frame construction; lower it only with a
      measured justification in a test comment) and include the measured value in the assertion
      message;
-   - a 1000-segment warm-up followed by a 10000-segment steady-state data run reports bytes per
-     segment and asserts the same absolute ceiling.
+   - a 1000-segment warm-up followed by a 10000-segment steady-state small-payload run reports
+     bytes per segment and asserts the same absolute ceiling; a large-frame measurement is reported
+     separately and is not part of the ceiling gate.
    Under `#if DEBUG`, assert only that the measured values are non-negative and attach them, so the
    solution-wide Debug run stays deterministic; under `#else`, assert the zero and ceiling values.
 2. Update `Tests/Pontifex.Factory.Tests/RRConverter/README.md` (groups, categories, run commands,
@@ -690,7 +733,7 @@ convert → `Init` the converted server → start.
 - `dotnet build Pontifex.sln -v minimal` succeeds without new warnings compared with the Stage 1
   baseline.
 - `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj -c Release --filter "TestCategory=Factory.RRConverter.Allocation"` passes.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes and selects no allocation fixture.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes and selects no allocation fixture.
 
 **Definition of done.** The idle pumps allocate zero, every measured segment stays under its
 committed ceiling, and the allocation facet is isolated from the main filter.
@@ -711,8 +754,10 @@ complete, and the full affected test set is green.
 1. Create `Pontifex/Converters/RRUnreliable/Specification.md` as a complete implementation
    specification using exactly the nine sections of
    `TransportSpecificationsSpecification.md` section 3:
-   - `1 Scope` with `1.1 References` to `RR/Reliable/Specification.md`,
-     `RR/Unreliable/Specification.md`, and the shared `RR/Specification.md`;
+   - `1 Scope` with `1.1 References` to the relative links
+     `../../Abstractions/Transports/RR/Reliable/Specification.md`,
+     `../../Abstractions/Transports/RR/Unreliable/Specification.md`, and
+     `../../Abstractions/Transports/RR/Specification.md`;
    - `2 Normative language` verbatim;
    - `3 Contract`: the public converter type, construction, graph registration, and role dispatch;
    - `4 Scheme and negotiation`: scheme `none`, the DM/control discriminator, the control envelopes
@@ -727,8 +772,8 @@ complete, and the full affected test set is green.
      `RR/Specification.md` section 6.2 (the converter requires a handshake and a per-client session
      before any request is presented; no handler callback occurs before acceptance), the equal peer
      maximum, per-session server failure, long-poll hold, malformed-packet drop, inbound-queue drop,
-     pre-handshake abandonment, the `DeliveryManager` 16-bit delivery-id wrap, and the reliable
-     session 65,536-id completed-window limit;
+     pre-handshake abandonment, `ChainFail`-wrapped terminal reasons, the `DeliveryManager` 16-bit
+     delivery-id wrap, and the reliable session 65,536-id completed-window limit;
    - `8 Implementation-defined choices`: every open area of the reliable type and the shared RR
      specification, with the converter's choice, including allocation strategy, the per-emission
      clone, and the DM/inner/core inclusion in the measured budget;
@@ -744,20 +789,24 @@ complete, and the full affected test set is green.
    current tree, groups, categories, every main-suite test, planned gaps, and deferred-by-design
    entries. Ensure the allocation facet is linked and the main run command excludes it.
 4. Run the full affected test set. If a failure is pre-existing, compare it to the baseline recorded
-   in Stage 1; otherwise fix it in this stage and record the change.
+   in Stage 1; otherwise fix it in this stage and record the change. Record the raw converter's
+   unsynchronized `DeliveryManager.ScheduleDelivery` race in the executor's final report as a
+   follow-up observation; do not fix it here.
 
 **Verification.**
 
 - `dotnet build Pontifex/Pontifex.csproj -v minimal` succeeds with 0 warnings.
 - `dotnet build Pontifex.sln -v minimal` succeeds without new warnings compared with the Stage 1
   baseline.
-- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation"` passes.
+- `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter&TestCategory!=Factory.RRConverter.Allocation&TestCategory!=Factory.RRConverter.Integration"` passes.
 - `dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj -c Release --filter "TestCategory=Factory.RRConverter.Allocation"` passes.
 - `dotnet test Tests/Pontifex.Transport.Direct.Tests/Pontifex.Transport.Direct.Tests.csproj --filter "TestCategory=Direct.RRConverter.Integration"` passes.
 - `dotnet test Pontifex.sln` passes, or every failure matches the Stage 1 baseline and is reported.
 - `git diff --check` reports no whitespace errors.
 - `grep -n '^## ' Pontifex/Converters/RRUnreliable/Specification.md` shows exactly sections 1 to 9;
   `awk 'length > 100 && !/^\|/' Pontifex/Converters/RRUnreliable/Specification.md` prints nothing.
+- Each relative link in `1.1 References` resolves from the specification's directory
+  (`test -f` for every linked path).
 
 **Definition of done.** The implementation specification is conformant and matches the code, both
 the main and allocation runs are green, the Direct integration test is green, and the full solution
