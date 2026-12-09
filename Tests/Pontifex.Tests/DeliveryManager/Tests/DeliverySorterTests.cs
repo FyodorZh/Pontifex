@@ -174,5 +174,26 @@ namespace Pontifex.Tests.Delivery
             Assert.That(sorter.Push(new DeliveryId(5), "b"), Is.False);
             Assert.That(sorter.Push(new DeliveryId(6), "c"), Is.True);
         }
+
+        [Test]
+        public void AnchoredMode_KeepsTheStartIdAsTheExpectedBase()
+        {
+            var sorter = new DeliverySorter<string>(DeliveryId.Zero.Next, anchorToStartId: true);
+
+            Assert.That(sorter.Push(new DeliveryId(2), "b"), Is.True);
+            Assert.That(sorter.TryPop(out _, out _), Is.False,
+                "id 2 must be held until the anchored base id 1 arrives");
+
+            Assert.That(sorter.Push(new DeliveryId(1), "a"), Is.True);
+            Assert.That(sorter.TryPop(out var id1, out var data1), Is.True);
+            Assert.That(id1, Is.EqualTo(new DeliveryId(1)));
+            Assert.That(data1, Is.EqualTo("a"));
+            Assert.That(sorter.TryPop(out var id2, out var data2), Is.True);
+            Assert.That(id2, Is.EqualTo(new DeliveryId(2)));
+            Assert.That(data2, Is.EqualTo("b"));
+
+            Assert.That(sorter.Push(new DeliveryId(1), "old"), Is.False,
+                "an id older than the anchored base must be rejected");
+        }
     }
 }

@@ -138,6 +138,7 @@
 | `TryPop_WhenEmpty_ReturnsFalse` | Popping an empty sorter is harmless. | The sorter reports absence rather than throwing. | — |
 | `GapFill_ThenPopsInOrder` | Filling a gap unblocks the buffered sequence. | The sorter resumes after the missing id arrives. | Push 1, pop; buffer 3 and 4; push 2; pop 2, 3, 4. |
 | `SameIdAfterPop_AcceptedForNextSequence` | An id just consumed is stale; the next id is accepted. | Advance-by-one semantics are exact. | After popping 5, push 5 is rejected and push 6 is accepted. |
+| `AnchoredMode_KeepsTheStartIdAsTheExpectedBase` | Anchored mode assigns `_id = startId` and does not overwrite it on the first push. | With `DeliveryId.Zero.Next` as the start id, id `2` is held until id `1` arrives, then both pop in order; an id older than the base is rejected. | Used by `DeliverySortingManager(..., anchorToStartId: true)` for a delivery manager whose first delivery id is `1`, so a lost first frame leaves a gap instead of being skipped. The default mode is unchanged. |
 
 ### DeliverySortingManager
 

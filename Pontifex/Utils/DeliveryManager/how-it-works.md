@@ -331,6 +331,14 @@ Ensures messages are delivered to the upper layer in `DeliveryId` order.
 - `TryPop()`: If `_parcels.TopKey == _id`, dequeue and advance `_id = _id.Next`. If `TopKey < _id`, set `_hasError = true` and fire `OnError`.
 - `Clear(destructor)`: Empties the queue (calling destructor per item), sets `_hasError = true`.
 
+**Anchored mode (`anchorToStartId: true`, default `false`):** For a stream whose first
+delivery id is known in advance (for example a `DeliveryManager` starts at `DeliveryId.Zero.Next`,
+so its first delivered id is `1`), the constructor sets `_id = startId` instead of
+`startId.Next`, and the first push does not overwrite `_id`. A missing id is buffered and blocks
+later ids exactly like any other gap; only an id older than the expected base is rejected. This
+prevents a lost first frame from redefining the base and lets its retransmission fill the gap. The
+default mode keeps the original first-push behaviour, so every existing caller is unaffected.
+
 **Error state**: Once `_hasError` is set, all `Push()` and `TryPop()` calls fail permanently. The sorter must be replaced.
 
 ### DeliverySortingManager
@@ -338,6 +346,9 @@ Ensures messages are delivered to the upper layer in `DeliveryId` order.
 Optional wrapper around `IDeliveryManagerUserSide` that reorders incoming messages by `DeliveryId`.
 
 - Wraps the inner DM's `Received` event through a `DeliverySorter<UnionDataList>`
+- Passes `DeliveryId.Zero.Next` (`1`) as the sorter start id, and forwards the optional
+  `anchorToStartId` flag to the sorter; the converter link uses anchored mode so the DM's first
+  delivery id `1` is the expected base
 - Exposes its own `Received` (in-order) and `FailedToSort` events
 - Forwards ownership of each delivered parcel to its own `Received` subscriber; releases the
   parcel only when no subscriber is attached

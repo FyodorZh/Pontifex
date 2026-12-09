@@ -8,6 +8,9 @@
 - **Inheritance parent:** — (root, Test Suit)
 - **Contract:**
   [RRConverterProtocol.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterProtocol.cs),
+  [RRConverterLink.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterLink.cs),
+  [DeliverySorter.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs),
+  [DeliverySortingManager.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySortingManager.cs),
   [RRReliableFrame.cs](../../../Pontifex/Implementations/RR/Reliable/RRReliableFrame.cs),
   [RRUnreliableFrame.cs](../../../Pontifex/Implementations/RR/Unreliable/RRUnreliableFrame.cs),
   [DeliveryManager.cs](../../../Pontifex/Utils/DeliveryManager/DeliveryManager.cs),
@@ -57,13 +60,39 @@ the list-count varint. The converter-owned implementation specification is a lat
 | `OuterMessageMaxByteSize_BelowTheSupportedInnerMinimum_Throws` | Minimum inner maximum | An inner maximum below the supported minimum throws, and `64` produces an outer maximum of at least one. | The outer maximum is always far above one for a supported inner maximum. |
 | `OuterMessageMaxByteSize_WhenTheResultWouldBeBelowOne_Throws` | Result-below-one guard | No input yields an outer maximum below one: every input that would produces `ArgumentOutOfRangeException`, including `int.MinValue`, `-1`, `0`, `1`, and `63`. | The guard is defensive: the delivery-manager minimum throws first, so the test proves the observable contract (no non-positive result, always a throw) rather than reaching the guard itself. |
 
+### RRConverterLink
+
+| Test | Contract clause / behaviour | What it proves | Non-extractable notes |
+|---|---|---|---|
+| `Pump_WhenOneFrameIsEnqueued_DeliversItAndReleasesTheChunkAfterAck` | A queued frame becomes an ordered user frame; acknowledgement releases its outstanding-chunk estimate. | One frame is delivered unchanged, and after the delivery report returns to the sender the outstanding count drops to zero. | The delivery manager's first delivery id (`1`) is accepted, proving the anchored base at the link level. The acknowledgement is a second delivery-managed packet emitted by the receiver's pump. |
+| `Pump_WhenTwoFramesAreEnqueued_DeliversBothInOrder` | Ordered delivery of more than one frame. | Two frames arrive in delivery order even though the dispatcher's priority queue is not stable for equal schedule times. | The test asserts only the delivered order, not the emission order. |
+| `Deliver_WhenTheFirstFrameIsLost_HoldsTheSecondUntilTheFirstIsRetransmitted` | Anchored mode: a lost first frame leaves a gap. | The second delivery is held, no sort failure is reported, and a retransmission of id `1` unblocks both frames in order. | This is the failure the default first-push sorter cannot handle; it is the reason for `anchorToStartId: true`. The receiver's pump is not driven, so the sender must retransmit. |
+| `Pump_AfterADroppedAck_RetransmitsTheUncorruptedPacket` | The emission clone protects the retransmission buffer. | The peer consumes and mutates the emitted clone in place, and a retransmission after the retry delay still has exactly the original delivery-managed contents. | The harness carrier prepends a byte to every emitted packet and the delivery strips it; a missing clone would let the peer pop the discriminator and wire id from the retained buffer. |
+| `ProcessIncoming_WhenTheSamePacketIsDeliveredTwice_DeliversItOnce` | Deduplication of retransmitted wire packets. | Delivering the same delivery-managed packet twice fires the user callback once. | The duplicate is a clone with the same `wireChunkId`, which is the identity the deduplicator uses. |
+| `Deliver_WhenPacketsArriveOutOfOrder_HoldsUntilTheGapIsFilled` | Out-of-order arrivals are reordered. | The later id is buffered until the earlier id arrives, then both are delivered in order. | The test selects packets by their delivery id because dispatcher emission order for equal keys is not guaranteed. |
+| `Pump_WhenAFrameExceedsTheSingleChunkLimit_FragmentsAndReassembles` | Multi-chunk fragmentation and reassembly. | A 300-byte frame at a 256-byte delivery-manager maximum splits into two chunks and is delivered once with the original size. | The chunk estimate (`2`) matches the delivery manager's actual chunk count. |
+| `Pump_WhenTheSendQueueHoldsABurstAboveTheChunkCap_DefersTheRest` | `MaxOutstandingChunks` bounds a pump iteration. | A 600-frame burst schedules exactly `MaxOutstandingChunks` chunks and leaves the rest queued; failures stay at zero and the link stays `Ok`. | The cap (512) is below the dispatcher (5000) and deduplicator (1024) capacities, so a pump cannot overflow either. |
+| `Pump_WhenARetryBudgetIsExhausted_ReportsADeliveryFailureButStaysOk` | Retry exhaustion is a per-delivery failure, not a link failure. | After the retry timeout the failure counter increments, the outstanding count drops to zero, and the pump still returns `Ok`. | The outer request/response TTL owns the outcome; the link does not terminate. |
+| `ProcessIncoming_WhenAnIdOlderThanTheAnchoredBaseArrives_FailsTheLink` | An id older than the expected base is a sort failure. | A delivery id below the anchored base is rejected and the next pump returns `Failed`. | A missing (higher) id is held normally; only an older id is permanent. The wire chunk id must be near the window start, otherwise the deduplicator rejects the packet as an overflow before the sorter sees it. |
+| `Pump_WhenAFrameExceedsTheDeliveryMaximum_FailsTheLinkAndRejectsFurtherFrames` | A non-`Ok` schedule result is a permanent link failure. | An oversized frame makes the pump return `Failed`, the delivery manager releases the frame, and a later `Enqueue` returns `Error` without taking ownership. | Ownership is checked with `TrackingMemoryRental`; the caller releases the rejected frame exactly once. |
+| `Enqueue_WhenTheSendQueueIsFull_ReturnsBufferOverflowAndLeavesOwnershipWithTheCaller` | The bounded send queue. | Filling `SendQueueCapacity` frames makes the next `Enqueue` return `BufferOverflow` while the caller still owns the frame; releasing it returns it to the pool once. `Clear` then releases the queued frames once. | This is the only thread-safe link entry point. Clearing releases only link-owned frames; the delivery manager releases its own. |
+| `Clear_WhenFramesAreQueued_ReleasesThemAndPreventsDelivery` | `Clear` ownership and the `Enqueue`-after-clear guard. | Clearing releases every queued frame, the pump returns `Failed`, nothing is delivered, and a later `Enqueue` returns `Error` without taking ownership. | The pump after `Clear` is a guard, not a supported recovery path. |
+| `ProcessIncoming_WhenAPacketIsMalformed_DropsItAndKeepsDelivering` | A malformed delivery-managed packet is dropped, never a link failure. | A `Bool`-first packet with a non-`ushort` wire chunk id is dropped and a valid packet is still delivered afterwards. | The delivery manager releases the malformed packet. The deduplicator is not reached, so its window is unaffected. |
+| `Pump_WhenAFrameEqualsTheOuterMaximum_DeliversIt` | The outer maximum fits the delivery manager. | A frame of exactly `OuterMessageMaxByteSize` for a 256-byte inner maximum is accepted, fragmented into the full 255 chunks, and delivered unchanged. | This is the end-to-end size boundary; the protocol suite pins the arithmetic, this test pins the link. |
+
+### Harness self-tests
+
+| Test | Contract clause / behaviour | What it proves | Non-extractable notes |
+|---|---|---|---|
+| `AcquireAndRelease_AcquiredMinusReleasedEqualsLive` | `TrackingMemoryRental` counters. | Acquiring one collectable resource makes exactly one live resource; releasing it makes none; `Acquired - Released` always equals `Live` and no reference-counter error is recorded. | The harness self-test carries `Factory.RRConverter.Harness`, not the suite root category. |
+| `AcquireAfterRelease_CountsTheLiveResourceOnce` | The rental counts live resources by reference-count transitions. | A resource released and re-acquired by the pool is counted as one live resource, not two, and both releases are counted. | The pool may reuse the same instance; the rental subscribes to its reference counter only once. |
+
 ## Planned
 
 | Missing test or gap | Owner | Reason |
 |---|---|---|
 | `Tests/Integration/` group: client wrapper, server wrapper, and end-to-end conversion tests | This layer | The wrappers, the fake network, and the recording handlers are delivered by later stages of the conversion work; the group is created together with them and added to the README layout then. |
-| `Tests/Probes/` group: idle-pump and per-segment allocation probes | This layer | The probes need the delivery link and both wrappers, which do not exist yet; the group is created together with them and added to the README layout then. |
-| `RRConverterLink` delivery, ordering, retransmission, duplicate suppression, and overflow tests | This layer | The link does not exist yet; its constants are already fixed and covered here. |
+| `Tests/Probes/` group: idle-pump and per-segment allocation probes | This layer | The probes need both wrappers, which do not exist yet; the group is created together with them and added to the README layout then. |
 | Converter registration in `ConvertersGraph.Default` and role dispatch | This layer | The public converter and both wrappers do not exist yet. |
 | Handshake retry, timeout, and mismatch branches | `Tests/Integration/` group of this layer | They need the client wrapper and a fake carrier that can drop and reorder segments. |
 

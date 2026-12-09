@@ -14,10 +14,12 @@ namespace Pontifex.Delivery
 
         private bool _hasError;
         private bool _firstMessageReceived;
+        private readonly bool _anchorToStartId;
 
-        public DeliverySorter(DeliveryId startId)
+        public DeliverySorter(DeliveryId startId, bool anchorToStartId = false)
         {
-            _id = startId.Next;
+            _anchorToStartId = anchorToStartId;
+            _id = anchorToStartId ? startId : startId.Next;
         }
 
         public void Clear(Action<TParcel> parcelDestructor)
@@ -36,7 +38,7 @@ namespace Pontifex.Delivery
                 return false;
             }
 
-            if (!_firstMessageReceived)
+            if (!_anchorToStartId && !_firstMessageReceived)
             {
                 _firstMessageReceived = true;
                 _id = id;

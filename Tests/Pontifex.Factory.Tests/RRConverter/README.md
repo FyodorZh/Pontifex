@@ -29,6 +29,12 @@ others. The suite file names abbreviate the group by its first component.
 - [RRConverterProtocol.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterProtocol.cs) —
   the physical segment protocol, the control envelopes, the handshake and pump constants, and the
   size formulas.
+- [RRConverterLink.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterLink.cs) — the
+  transport-independent delivery link: the bounded send queue, the anchored sorter, outstanding
+  chunk accounting, and the clone that protects the delivery-manager retransmission buffer.
+- [DeliverySorter.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs) and
+  [DeliverySortingManager.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySortingManager.cs)
+  — the anchored ordering mode the link uses.
 - [RRReliableFrame.cs](../../../Pontifex/Implementations/RR/Reliable/RRReliableFrame.cs) — the
   largest reliable frame header that the outer maximum must leave room for.
 - [RRUnreliableFrame.cs](../../../Pontifex/Implementations/RR/Unreliable/RRUnreliableFrame.cs) —
@@ -55,9 +61,11 @@ will be linked here when it exists.
 - Layer name = subsystem name: `RRConverter`.
 - Suite root namespace: `Pontifex.Factory.Tests.RRConverter`.
 - Test file = `<Subject>Tests.cs`; fixture class = `<Subject>Tests`.
+- Harness types live in `Pontifex.Factory.Tests.RRConverter.Harness`; harness self-tests live in
+  `Pontifex.Factory.Tests.RRConverter.Harness.Tests`.
+- Every suite fixture carries `[Category("Factory.RRConverter")]`; a harness self-test fixture
+  carries `[Category("Factory.RRConverter.Harness")]` instead.
 - Test methods = `Method_Scenario_ExpectedResult`.
-- Harness types, when they exist, live in `Pontifex.Factory.Tests.RRConverter.Harness`.
-- Every fixture carries `[Category("Factory.RRConverter")]`.
 
 ## Directory layout
 
@@ -65,23 +73,42 @@ will be linked here when it exists.
 RRConverter/
 ├── README.md
 ├── Coverage.md
+├── Harness/
+│   ├── LinkPairHarness.cs
+│   ├── TrackingMemoryRental.cs
+│   └── Tests/
+│       └── TrackingMemoryRentalTests.cs
 └── Tests/
+    ├── RRConverterLinkTests.cs
     └── RRConverterProtocolTests.cs
 ```
 
-`Tests/` belongs to the single `RRConverter` layer. `Harness/` does not exist yet; the delivery
-link, the fake network, and the recording doubles are added by later stages of the conversion work
-and will be listed here when they land.
+`Tests/` belongs to the single `RRConverter` layer. `Harness/` holds the link pair, the recording
+carrier consumer, and the tracking memory rental; `Harness/Tests/` holds the rental self-test. The
+fake network and the recording handlers are added by later stages of the conversion work and will
+be listed here when they land.
 
 ## Groups
 
-There are no groups yet. All current test files live directly under `Tests/`.
+There are no groups yet. All current suite test files live directly under `Tests/`.
 
 ## Harness layout and sharing
 
-There is no harness yet, so there are no harness self-tests and the `Factory.RRConverter.Harness`
-category is reserved but unused. Harness doubles, when added, belong to this layer's `Harness/`
-directory and are not shared with any sibling suite.
+Harness doubles are hand-written; no mocking library is used.
+
+- `Harness/LinkPairHarness.cs` — one `LinkPairHarness` per test. It owns two
+  `RRConverterLink` instances, a manual clock, and two `RecordingPacketConsumer` carriers. It
+  exposes pump, deliver, drop, duplicate, deliver-by-delivery-id, and manual-clock operations, so
+  retransmission, duplication, and reordering are driven explicitly without sleeps. Each carrier
+  prepends one byte to every emitted packet and the delivery operation strips it, modelling a
+  carrier that frames payloads in place.
+- `Harness/TrackingMemoryRental.cs` — wraps a fresh `MemoryRental` and counts collectable
+  acquisitions and reference-count transitions to zero. `Live` is `Acquired - Released`; `Errors`
+  records reference-counter errors such as a double release. The ownership tests assert that a
+  cleared link or a caller-owned rejected frame leaves nothing live and no error.
+- `Harness/Tests/TrackingMemoryRentalTests.cs` — the only harness self-test. It carries
+  `Factory.RRConverter.Harness` instead of the suite root category.
+- Harness is local to this suite and is not shared with any sibling suite.
 
 ## Coverage
 
@@ -97,8 +124,8 @@ groups are recorded there too.
     main filter.
   - `Factory.RRConverter.Integration` — tests that depend on the reused reliable core's dispatch
     thread or on the end-to-end flow. Non-default facet; excluded from the main filter.
-- Harness category: `Factory.RRConverter.Harness` is reserved for future harness self-tests and is
-  not used today.
+- Harness category: `Factory.RRConverter.Harness`. It is carried by harness self-tests only; the
+  current self-test is `TrackingMemoryRentalTests`.
 
 ## Running
 
@@ -126,6 +153,18 @@ Filter to the protocol fixture:
 dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRConverterProtocolTests" --logger "console;verbosity=detailed"
 ```
 
+Filter to the link fixture:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRConverterLinkTests" --logger "console;verbosity=detailed"
+```
+
+Run the harness self-tests:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter.Harness" --logger "console;verbosity=detailed"
+```
+
 ## Adding tests
 
 1. Put the test under `Tests/`, or under a group folder inside `Tests/` when the suite grows a
@@ -147,9 +186,9 @@ inheritance tree, convert the suite to an Abstract Test Suit as described in
 
 - `RRReliable` and `RRUnreliable` semantics, codecs, and contracts. Those belong to their own
   suites; this suite only consumes the constants and frame headers it must place.
-- The delivery-manager wire format, acking, retransmission, chunking, and duplicate suppression.
-  Those belong to the delivery-manager suites; this suite only proves the limits the converter
-  derives from them.
+- The delivery-manager wire format, acking, retransmission, chunking, and duplicate suppression as
+  delivery-manager contracts. Those belong to the delivery-manager suites; this suite proves only
+  the limits the converter derives from them and the link's use of them.
 - The raw `RawUnreliable` to `RawReliable` converter and its handshake. That belongs to the
   `Factory.Converters` suite.
 - Converter-graph path selection and compilation wiring. Those belong to the loose
