@@ -239,7 +239,8 @@ unit-tested before any transport or link code exists.
      `MaxInFlightDataSegments = 4`, `HandlerPoolCapacity = 32`,
      `SendQueueCapacity = 1024`, `InboundQueueCapacity = 1024`,
      `OutboxCapacity = 1024`, `DmOutputQueueCapacity = 4096`,
-     `MaxOutstandingChunks = 2048`, `DmDispatcherCapacity = 5000`,
+     `MaxOutstandingChunks = 512`, `DmDispatcherCapacity = 5000`,
+     `DmDeduplicatorCapacity = 1024`,
      `DeliveryRetryTimeoutMilliseconds = 30000`,
      `DeliveryRetryBaseIntervalMilliseconds = 100`;
    - `DmMessageMaxByteSize(int innerMessageMaxByteSize)` returning
@@ -303,7 +304,9 @@ unit-tested before any transport or link code exists.
      multi-chunk chunk and a frame at the single-chunk limit, run a real `ProcessOutgoing`, and
      assert every emitted packet has `GetDataSize() <= innerMax`;
    - hold values below, at, and above the 5000 ms cap, including a 200 ms TTL where the hold is
-     100 ms, and no throw for a 1 ms TTL;
+     100 ms, no throw for a 1 ms TTL, and `ArgumentOutOfRangeException` for a non-positive TTL;
+   - `DmMessageMaxByteSize` throws below 64 and `OuterMessageMaxByteSize` throws when its result is
+     below 1;
    - the handshake retry and timeout constants are positive and ordered;
    - `OuterMessageMaxByteSize` below 1 throws.
    Record every test in `Coverage.md`.
@@ -359,12 +362,14 @@ is covered by the allocation probes in Stage 7.
      release the frame on every path; the link does not touch it after the callback returns;
    - track outstanding dispatcher chunks. Compute `singleMax = dmMessageMax - 10` and
      `multiMax = dmMessageMax - 14`; estimate a frame's chunks as `1` when its `GetDataSize()` is at
-     most `singleMax`, otherwise `min(255, ceil(size / multiMax))`. Keep a delivery-id map to
-     chunks and an `_outstandingChunks` counter updated on `ScheduleDelivery`, `Delivered`, and
+     most `singleMax`, otherwise `min(255, ceil(size / multiMax))`. Keep a pre-sized
+     `ushort[]` indexed by `DeliveryId.Id` (65536 entries, allocated once per link) for the chunk
+     count and an `_outstandingChunks` counter updated on `ScheduleDelivery`, `Delivered`, and
      `FailedToDeliver`. Before scheduling a frame, if
      `_outstandingChunks + estimate > MaxOutstandingChunks`, stop draining and leave the frame
-     queued for the next pump. `MaxOutstandingChunks` is below `DmDispatcherCapacity`, so the
-     dispatcher never overflows. A `FailedToDeliver` is a per-delivery failure: log it, decrement
+     queued for the next pump. `MaxOutstandingChunks` is below both `DmDispatcherCapacity` and
+     `DmDeduplicatorCapacity` (512 < 1024), so neither the dispatcher nor the receiver's
+     deduplicator window overflows. A `FailedToDeliver` is a per-delivery failure: log it, decrement
      the outstanding-chunk count, and let the outer request/response TTL report the outcome; it
      does **not** fail the link. Only a `FailedToSort`, a dispatcher failure, or a non-`Ok`
      `ScheduleDelivery` is a permanent link failure. A rejected `dmPackets.Put` is the caller's
@@ -419,12 +424,14 @@ is covered by the allocation probes in Stage 7.
    - fragmentation and reassembly of a frame larger than the DM single-chunk limit;
    - a burst larger than `MaxOutstandingChunks` defers scheduling;
      `OutstandingChunksForTests` stays at or below the cap and `DeliveryFailureCountForTests` does
-     not grow; a `FailedToDeliver` does not fail the link, while a `FailedToSort` does;
+     not grow; a gap larger than `DmDeduplicatorCapacity` is not produced because the cap is 512;
+     a `FailedToDeliver` does not fail the link, while a `FailedToSort` does;
    - a dropped packet retried until the retry budget is exhausted increments
-     `DeliveryFailureCountForTests` and the link stays `Ok`; a sorter gap reports `Failed`;
+     `DeliveryFailureCountForTests` and the link stays `Ok`; an id older than the expected base
+     reports `Failed`, while a missing id is held normally;
    - a frame larger than the DM maximum makes `Pump` return `Failed` and sets `IsFailedForTests`;
    - `Clear()` followed by `Enqueue` returns `Error`, takes no ownership, and the caller releases
-     the frame exactly once;
+     the frame exactly once; the same holds after `Pump` returns `Failed`;
    - malformed DM packet dropped, followed by a valid packet that is still delivered;
    - a frame of exactly `OuterMessageMaxByteSize` is enqueued and delivered;
    - `Enqueue` on a full queue returns `BufferOverflow`, leaves the frame owned by the caller, and
@@ -594,8 +601,8 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - a downlink response is delivered to the outer handler in order; use
      `PumpGateForTests` and bounded events to observe callbacks deterministically;
    - a production-pump affinity case (`startPumpThread: true`) asserts every outbound
-     `inner.Request`/`IRRUnreliableResponse.Response`/`SetMessageCount` thread id equals
-     `PumpThreadIdForTests` and differs from the test thread;
+     `inner.Request` thread id equals `PumpThreadIdForTests` and differs from the test thread; the
+     server-side `Response`/`SetMessageCount` affinity is asserted by the Stage 4 server test;
    - a lost poll is replaced after the watchdog deadline by cancelling the old handler;
    - a held poll timeout produces a keepalive and a replacement poll;
    - `OutstandingPollCountForTests` never exceeds one across idle, active, and loss scenarios;
@@ -610,7 +617,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - stop schedules `Finish(Failed)` before `onStopped`, stops the inner first, and releases every
      queued frame including the DM output queue, checked with a tracking `IMemoryRental`; after
      `Stop`, call `PumpForTests()` once to run the manual-mode teardown before asserting release;
-   - an inner stop invalidates the outer transport and invokes `onStopped`.
+   - an inner stop invalidates the outer transport and invokes `onStopped`;
+   - a recording `deferTerminal: work => recorded.Add(work)` proves the inner stop does not run the
+     terminal action synchronously; invoking the recorded action then runs `onStopped`, while the
+     production default (thread-pool deferral) is exercised in the Direct test.
    Record every test in `Coverage.md`.
 4. Update `Coverage.md` and add the client wrapper contract link to `README.md`.
 
@@ -696,7 +706,8 @@ answers every incoming segment with a valid downlink batch.
      iteration drains the pending-handshake queue first (validate, reject, or create a session),
      copies session references into a reusable pre-sized list under the registry lock, then for
      each session **classifies** the drained inbox: a DM packet calls `link.ProcessIncoming`; a
-     Data segment records its response handle as the current data handle; a Poll is moved into the
+     Data segment enqueues its response handle into a per-session pending-data-handle queue (one
+     entry per Data segment, FIFO); a Poll is moved into the
      session's single held-poll slot, answering and releasing any previously held poll with a
      keepalive. It then drains the **uplink** queue into `link.Enqueue` (if it returns
      `BufferOverflow`, leave the head frame queued and retry next iteration), calls
@@ -714,8 +725,9 @@ answers every incoming segment with a valid downlink batch.
      `1..RRConverterProtocol.MaxBatchMessageCount` and at most the current downlink queue count;
      if `SetMessageCount` throws because the handle closed or expired, abandon the handle and keep
      the packets queued; if a send returns non-`Ok`, stop, requeue only the **unsent remainder**
-     (the failed payload is already released by the inner transport), and abandon the handle; a
-     batch with no downlink work sends one `Poll` keepalive;
+     into a per-session remainder queue (not back into the middle of the downlink `Queue<T>`) so
+     order is preserved, and abandon the handle; a batch with no downlink work sends one `Poll`
+     keepalive; close every pending-handshake response handle during teardown;
    - hold rule: at most one held poll per session; a new poll while one is held answers the old
      with a keepalive and replaces it; hold expiry sends a keepalive and releases the handle by
      casting to `RRUnreliableResponse` and calling `Close()` when possible, otherwise abandoning
@@ -750,6 +762,8 @@ answers every incoming segment with a valid downlink batch.
      frame, and a later response after the queue drains returns `Ok`;
    - downlink batching uses `SetMessageCount` and delivers two ordered responses;
    - a data segment is answered on its own handle even while a poll is held;
+   - several data segments drained in one iteration are each answered in FIFO order from the
+     pending-data-handle queue, with none left until TTL;
    - a closed or expired handle is abandoned without losing queued packets;
    - duplicate DM packets produce one outer request;
    - two clients keep independent sessions and handlers;
@@ -904,7 +918,9 @@ the production pump and bounded events, proving the public dispatch, role wiring
 
 **Definition of done.** The converter works over Direct with the production pump, including
 responses, completion, cancellation, stop, and the converted type identity. The Direct suite's
-`README.md` and `Coverage.md` exist and satisfy `Tests/RULES.md` CHECK-01 through CHECK-12.
+`README.md` and `Coverage.md` exist and satisfy `Tests/RULES.md` CHECK-01 through CHECK-12; the
+README documents that the suite's only fixture is Integration, so the default run has zero tests,
+and gives both the default and integration commands.
 
 **Risks / notes.** Direct uses real threads; use events and bounded timeouts. The order is create →
 convert → `Init` the converted server → start.
@@ -937,17 +953,19 @@ convert → `Init` the converted server → start.
      server side and report bytes per segment; assert each is
      at or below the absolute ceiling committed in the test source. Start at 4096 bytes per
      segment, including the per-emission clone and control-frame construction; after the first
-     measured run, replace it with the measured value plus 25 percent (rounded up) and record the
-     number and reasoning in a test comment. Include the measured value in the assertion message;
+     measured run, replace it with `min(4096, ceil(measured * 1.25))` and record both numbers and
+     the reasoning in a test comment. Include the measured value in the assertion message;
    - a 1000-segment warm-up followed by a 10000-segment steady-state small-payload run reports
      bytes per segment and asserts the same absolute ceiling. Drive the two-link pair so delivery
      reports bound the in-flight window, or measure inbound-only segments; a single outbound-only
      link would hit the DM's 5000-delivery dispatcher capacity.
    - a burst probe schedules more than `MaxOutstandingChunks` worth of frames, asserts the link
-     defers scheduling instead of overflowing the dispatcher, and asserts
-     `OutstandingChunksForTests` stays at or below the cap and `DeliveryFailureCountForTests` does
-     not grow.
-   - a large-frame measurement is reported separately and is not part of the ceiling gate.
+     defers scheduling instead of overflowing the dispatcher or the receiver's deduplicator window
+     (cap 512 < 1024), and asserts `OutstandingChunksForTests` stays at or below the cap and
+     `DeliveryFailureCountForTests` does not grow.
+   - a large-frame measurement is reported separately and is not part of the ceiling gate; the
+     allocation probes disable the fake network's thread recording so harness allocations do not
+     enter the ceiling.
    Under `#if DEBUG`, assert only that the measured values are non-negative and attach them, so the
    solution-wide Debug run stays deterministic; under `#else`, assert the zero and ceiling values.
 2. Update `Tests/Pontifex.Factory.Tests/RRConverter/README.md` (groups, categories, run commands,
@@ -1009,7 +1027,9 @@ complete, and the full affected test set is green.
      session), local capacity exhaustion (`FailedToDeliver` drops one delivery and the outer
      request/response TTL reports the outcome; it does not fail the link), `ChainFail`-wrapped
      terminal reasons, the `DeliveryManager` 16-bit delivery-id wrap, and the reliable session
-     65,536-id completed-window limit;
+     65,536-id completed-window limit, the DM wire-chunk-id 16-bit wrap, and the fact that reaping
+     a live client is safe only for a new client (a reaped live client must reconnect and
+     re-handshake);
    - `8 Implementation-defined choices`: every open area of the reliable type and the shared RR
      specification, with the converter's choice, including allocation strategy, the per-emission
      clone, and the DM/inner/core inclusion in the measured budget;
@@ -1051,7 +1071,7 @@ complete, and the full affected test set is green.
 - Each relative link in `1.1 References` resolves from the specification's directory
   (`test -f` for every linked path).
 - `head -1` prints `# RRUnreliableToRRReliableConverter Specification`; `file` reports UTF-8 and
-  `tail -c1` reports a newline; every fenced block declares `csharp`, `text`, or `bash`.
+  `tail -c1` reports a newline; every fenced block declares `csharp`, `text`, `mermaid`, or `bash`.
 
 **Definition of done.** The implementation specification is conformant and matches the code, both
 the main and allocation runs are green, the Direct integration test is green, the suite
