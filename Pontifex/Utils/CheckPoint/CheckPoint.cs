@@ -88,7 +88,8 @@ namespace Pontifex.Utils.CheckPointGate
                 _isArmed = true;
                 _hitCount = requiredHits - 1;
 
-                var tcs = new TaskCompletionSource<CheckPointWaitResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var tcs = new TaskCompletionSource<CheckPointWaitResult>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
                 _armTcs = tcs;
                 return tcs.Task;
             }
