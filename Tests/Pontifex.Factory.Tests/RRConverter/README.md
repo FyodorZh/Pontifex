@@ -35,6 +35,10 @@ others. The suite file names abbreviate the group by its first component.
 - [RRUnreliableToRRReliableClient.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableClient.cs)
   — the client wrapper: the handshake, the pre-handshake queue, the long poll, the bounded data
   pipeline, handler reclamation, and the pump-thread teardown.
+- [RRUnreliableToRRReliableServer.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableServer.cs)
+  — the server wrapper: per-client sessions, handshake validation, the bounded session inbox,
+  uplink and downlink queues, data-handle and held-poll routing, batching, reaping, and the
+  pump-thread teardown.
 - [DeliverySorter.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs) and
   [DeliverySortingManager.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySortingManager.cs)
   — the anchored ordering mode the link uses.
@@ -80,23 +84,30 @@ RRConverter/
 │   ├── FakeRRUnreliableNetwork.cs
 │   ├── LinkPairHarness.cs
 │   ├── RecordingRRReliableHandlers.cs
+│   ├── ScriptedConverterClient.cs
 │   ├── ScriptedConverterServer.cs
+│   ├── ScriptedRRReliableServerHandler.cs
 │   ├── TrackingMemoryRental.cs
 │   └── Tests/
 │       └── TrackingMemoryRentalTests.cs
 └── Tests/
     ├── RRConverterLinkTests.cs
     ├── RRConverterProtocolTests.cs
-    └── RRUnreliableToRRReliableClientTests.cs
+    ├── RRUnreliableToRRReliableClientTests.cs
+    └── Integration/
+        └── RRUnreliableToRRReliableServerTests.cs
 ```
 
 `Tests/` belongs to the single `RRConverter` layer. `Harness/` holds the link pair, the fake
-network and scripted server, the recording handlers, the recording carrier consumer, and the
-tracking memory rental; `Harness/Tests/` holds the rental self-test.
+network and the scripted client and server peers, the scripted reliable server application, the
+recording handlers, the recording carrier consumer, and the tracking memory rental;
+`Harness/Tests/` holds the rental self-test.
 
 ## Groups
 
-There are no groups yet. All current suite test files live directly under `Tests/`.
+`Tests/Integration/` is the declared integration group. It holds the fixtures that depend on the
+reused reliable core's dispatch thread or on a production pump; the current member is
+`RRUnreliableToRRReliableServerTests`.
 
 ## Harness layout and sharing
 
@@ -119,8 +130,15 @@ Harness doubles are hand-written; no mocking library is used.
 - `Harness/ScriptedConverterServer.cs` — the scripted unreliable peer. It answers the handshake,
   owns a real `RRConverterLink` for the downlink, acknowledges delivery-managed packets, holds or
   releases a poll, and can inject a raw downlink payload for permanent-link-failure tests.
+- `Harness/ScriptedConverterClient.cs` — the scripted converter client peer. It sends direct
+  handshake, poll, and data segments through a real RR unreliable client, owns a real
+  `RRConverterLink` for both directions, records every control reply and outer reliable frame, and
+  keeps the link on the thread that pumps it.
+- `Harness/ScriptedRRReliableServerHandler.cs` — the scripted reliable server application. It
+  records every request, can answer or hold the handles, and records every send result so the
+  bounded uplink tests observe `BufferOverflow`.
 - `Harness/RecordingRRReliableHandlers.cs` — recording reliable and unreliable handler doubles
-  used by the client wrapper tests and later peer tests.
+  used by the client wrapper tests and the production-pump server test.
 - `Harness/Tests/TrackingMemoryRentalTests.cs` — the only harness self-test. It carries
   `Factory.RRConverter.Harness` instead of the suite root category.
 - Harness is local to this suite and is not shared with any sibling suite.
@@ -180,6 +198,18 @@ Filter to the client wrapper fixture:
 dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRUnreliableToRRReliableClientTests" --logger "console;verbosity=detailed"
 ```
 
+Run the integration facet:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "TestCategory=Factory.RRConverter.Integration&TestCategory!=Factory.RRConverter.Allocation" --logger "console;verbosity=detailed"
+```
+
+Filter to the server wrapper fixture:
+
+```
+dotnet test Tests/Pontifex.Factory.Tests/Pontifex.Factory.Tests.csproj --filter "FullyQualifiedName~RRUnreliableToRRReliableServerTests" --logger "console;verbosity=detailed"
+```
+
 Run the harness self-tests:
 
 ```
@@ -214,8 +244,9 @@ inheritance tree, convert the suite to an Abstract Test Suit as described in
   `Factory.Converters` suite.
 - Converter-graph path selection and compilation wiring. Those belong to the loose
   `ConvertersGraphTests` and to the `Factory.Bootstrap` and `Factory.Compilation` suites.
-- Allocation ceilings and end-to-end conversion. Those are the `Factory.RRConverter.Allocation`
-  and `Factory.RRConverter.Integration` facets delivered by later stages.
+- Allocation ceilings and the public converter's end-to-end conversion. Those are the
+  `Factory.RRConverter.Allocation` and the remaining `Factory.RRConverter.Integration` work
+  delivered by later stages; the server wrapper's integration fixture is already in this suite.
 
 ## Rules
 

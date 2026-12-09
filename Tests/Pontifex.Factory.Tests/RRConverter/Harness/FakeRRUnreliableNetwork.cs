@@ -62,6 +62,8 @@ internal sealed class FakeRRUnreliableNetwork
     private int _duplicateServerToClient;
     private int _rejectClientToServer;
     private int _rejectServerToClient;
+    private int _rejectServerToClientAtSend;
+    private int _serverToClientSendCount;
     private bool _holdNextClientToServer;
     private bool _holdNextServerToClient;
 
@@ -107,6 +109,11 @@ internal sealed class FakeRRUnreliableNetwork
     public int ServerDataSegmentCount => Volatile.Read(ref _serverDataSegmentCount);
 
     public int ServerPollCount => Volatile.Read(ref _serverPollCount);
+
+    /// <summary>
+    /// Gets the number of server-to-client sends attempted so far, including rejected ones.
+    /// </summary>
+    public int ServerToClientSendCount => Volatile.Read(ref _serverToClientSendCount);
 
     public IReadOnlyList<int> RequestThreadIds
     {
@@ -165,6 +172,16 @@ internal sealed class FakeRRUnreliableNetwork
     public void RejectNextServerToClient()
     {
         Interlocked.Increment(ref _rejectServerToClient);
+    }
+
+    /// <summary>
+    /// Rejects the server-to-client send whose absolute one-based number is
+    /// <paramref name="sendNumber"/>. The frame is released and <see cref="SendResult.Error"/> is
+    /// returned, which lets a test fail the second send of a downlink batch.
+    /// </summary>
+    public void RejectServerToClientAtSend(int sendNumber)
+    {
+        Interlocked.Exchange(ref _rejectServerToClientAtSend, sendNumber);
     }
 
     public void HoldNextClientToServer()
@@ -351,6 +368,7 @@ internal sealed class FakeRRUnreliableNetwork
         RecordResponse();
         ClassifyServerSegment(frame);
 
+        int sendNumber = Interlocked.Increment(ref _serverToClientSendCount);
         bool drop;
         int reject;
 
@@ -362,6 +380,12 @@ internal sealed class FakeRRUnreliableNetwork
             if (reject != 0)
             {
                 _rejectServerToClient--;
+            }
+
+            if (_rejectServerToClientAtSend == sendNumber)
+            {
+                _rejectServerToClientAtSend = 0;
+                reject = 1;
             }
         }
 
