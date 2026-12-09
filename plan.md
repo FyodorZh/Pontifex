@@ -198,9 +198,9 @@ require a `DeliveryManager` and a source session before the client is validated.
 - `Tests/Pontifex.Transport.Direct.Tests` can see both `Pontifex` and `Pontifex.Transport.Direct`
   internals. Evidence: the `InternalsVisibleTo` entries in both project files.
 - `dotnet build Pontifex.sln` succeeds on the machine with SDK 10.0.102. The solution has
-  pre-existing warnings in projects with `TreatWarningsAsErrors` disabled; only
-  `Pontifex/Pontifex.csproj` is warning-free. Evidence: a baseline build was run before the plan
-  was written.
+  pre-existing warnings; the Stage 1 baseline is the sole authority for which projects may warn
+  and for the comparison in later stages. Evidence: a baseline build was run before the plan was
+  written.
 
 ## Prerequisites
 
@@ -291,8 +291,10 @@ unit-tested before any transport or link code exists.
    `RRConverterProtocolTests` and `[Category("Factory.RRConverter")]`. Cover:
    - DM/control discrimination by the first element type;
    - each control envelope round-trip, including a null reject text;
-   - malformed element counts, wrong element types, a foreign version and name parsed successfully
-     and compared by the caller, and a non-positive maximum/TTL;
+   - `BuildHandshakeRequest` and `BuildHandshakeAccepted` throw `ArgumentOutOfRangeException` for
+     a non-positive maximum or request TTL; the parsers do not validate the numeric values;
+   - malformed element counts, wrong element types, and a foreign version and name parsed
+     successfully and compared by the caller;
    - `OuterMessageMaxByteSize` plus `RRReliableFrame.MaxOverheadBytes` plus one is at most the
      `DeliveryManager.DeliveryMaxByteSize` of a DM built with `DmMessageMaxByteSize(innerMax)`;
      construct a frame whose `GetDataSize()` equals `dm.DeliveryMaxByteSize`, assert the DM accepts
@@ -347,8 +349,10 @@ is covered by the allocation probes in Stage 7.
    - `SendResult Enqueue(UnionDataList frame)`: a thread-safe, bounded
      `Queue<UnionDataList>` (`RRConverterProtocol.SendQueueCapacity`) guarded by one lock. On
      `Ok` the link owns the frame. On `BufferOverflow` the link takes no ownership: the caller
-     retains the frame and either retries it or releases it. `Clear()` releases only frames the link
-     owns; the wrapper must not drain or release the link's send queue separately;
+     retains the frame and either retries it or releases it. Once `Clear()` has run or `Pump` has
+     returned `Failed`, `Enqueue` returns `Error` and takes no ownership, so a send racing a stop
+     is released by the wrapper. `Clear()` releases only frames the link owns; the wrapper must not
+     drain or release the link's send queue separately;
    - `void ProcessIncoming(UnionDataList dmPacket)`: pump-thread only; call `_dm.ProcessIncoming`;
      a malformed packet is logged and dropped, never a link failure; the sorter delivers complete
      user frames through `onUserFrame` on this thread. `onUserFrame` takes ownership and must
@@ -360,9 +364,12 @@ is covered by the allocation probes in Stage 7.
      `FailedToDeliver`. Before scheduling a frame, if
      `_outstandingChunks + estimate > MaxOutstandingChunks`, stop draining and leave the frame
      queued for the next pump. `MaxOutstandingChunks` is below `DmDispatcherCapacity`, so the
-     dispatcher never overflows. A `FailedToDeliver` is a per-delivery failure: log it and let the
-     outer request/response TTL report the outcome; it does **not** fail the link. A
-     `FailedToSort` or an output-queue overflow is a permanent link failure;
+     dispatcher never overflows. A `FailedToDeliver` is a per-delivery failure: log it, decrement
+     the outstanding-chunk count, and let the outer request/response TTL report the outcome; it
+     does **not** fail the link. Only a `FailedToSort`, a dispatcher failure, or a non-`Ok`
+     `ScheduleDelivery` is a permanent link failure. A rejected `dmPackets.Put` is the caller's
+     failure: the clone is already consumed by the consumer and the DM retransmits; it is not a
+     link failure;
    - `RRConverterLinkStatus Pump(DateTime nowUtc, IConsumer<UnionDataList> dmPackets)`:
      pump-thread only; drain queued frames into `_dm.ScheduleDelivery` (the DM releases them on
      every return; a non-`Ok` result is a permanent link failure because the frame is already
@@ -370,11 +377,14 @@ is covered by the allocation probes in Stage 7.
      packet the consumer clones it with `packet.Clone(memory.CollectablePool)`, releases the DM's
      retained reference, and forwards the clone to `dmPackets`. `dmPackets.Put` consumes the clone
      on every return. The clone is the only converter-owned allocation on the emission path.
-     Subscribe to `_dm.FailedToDeliver` and `_sorting.FailedToSort`; either sets the failure flag.
-     Return `Failed` after a permanent sorter, dispatcher, or schedule failure;
+     Subscribe to `_dm.FailedToDeliver` and `_sorting.FailedToSort`; `FailedToDeliver` only
+     increments `DeliveryFailureCountForTests` and decrements the outstanding-chunk count, while
+     `FailedToSort` sets the failure flag. Return `Failed` after a permanent sorter, dispatcher, or
+     schedule failure;
    - `void Clear()`: release the queued frames, clear the sorter and DM, and mark the link cleared;
-   - `internal int QueuedFrameCountForTests` and `internal bool IsFailedForTests`, no other test
-     seams.
+   - `internal int QueuedFrameCountForTests`, `internal bool IsFailedForTests`,
+     `internal int OutstandingChunksForTests`, and `internal int DeliveryFailureCountForTests`;
+     no other test seams.
    `DeliveryManager.ProcessIncoming`, `ProcessOutgoing`, and `ScheduleDelivery` are all called from
    `Pump`/`ProcessIncoming`, i.e. one thread. `onUserFrame` is invoked on that thread and must not
    block or call back into the link.
@@ -407,10 +417,14 @@ is covered by the allocation probes in Stage 7.
    - duplicate suppression when the same DM packet is delivered twice;
    - out-of-order delivery held until the gap is filled;
    - fragmentation and reassembly of a frame larger than the DM single-chunk limit;
-   - a burst larger than `MaxOutstandingChunks` defers scheduling and never overflows the
-     dispatcher; a `FailedToDeliver` does not fail the link, while a `FailedToSort` does;
-   - a dropped packet retried until the retry budget is exhausted reports a per-delivery failure
-     and the link stays `Ok`; a sorter gap reports `Failed`;
+   - a burst larger than `MaxOutstandingChunks` defers scheduling;
+     `OutstandingChunksForTests` stays at or below the cap and `DeliveryFailureCountForTests` does
+     not grow; a `FailedToDeliver` does not fail the link, while a `FailedToSort` does;
+   - a dropped packet retried until the retry budget is exhausted increments
+     `DeliveryFailureCountForTests` and the link stays `Ok`; a sorter gap reports `Failed`;
+   - a frame larger than the DM maximum makes `Pump` return `Failed` and sets `IsFailedForTests`;
+   - `Clear()` followed by `Enqueue` returns `Error`, takes no ownership, and the caller releases
+     the frame exactly once;
    - malformed DM packet dropped, followed by a valid packet that is still delivered;
    - a frame of exactly `OuterMessageMaxByteSize` is enqueued and delivered;
    - `Enqueue` on a full queue returns `BufferOverflow`, leaves the frame owned by the caller, and
@@ -459,11 +473,11 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      `RRConverterProtocol.DmMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `public override int MessageMaxByteSize => RRConverterProtocol.OuterMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `protected override bool StartCarrier()`: call
-     `inner.Start(reason => ThreadPool.QueueUserWorkItem(_ => { if (IsStarted && !_stopping)
-     Fail(reason, "inner transport stopped"); }))`; the queue avoids running the outer stop under
-     the inner lifecycle lock; if it returns `false`, return `false`; then start the pump thread
-     unless `startPumpThread` is false; then enqueue the handshake request and signal the pump;
-     return `true`;
+     `inner.Start(reason => deferTerminal(() => { if (IsStarted && !_stopping)
+     Fail(reason, "inner transport stopped"); }))`; the deferral avoids running the outer stop
+     under the inner lifecycle lock and is inline in tests; if it returns `false`, return `false`;
+     then start the pump thread unless `startPumpThread` is false; then enqueue the handshake
+     request and signal the pump; return `true`;
    - `protected override void StopCarrier(StopReason reason)`: set a stopping flag; stop the inner
      first so no more carrier callbacks can arrive; signal the pump and wait for its exit with a
      bounded wait (`TimeSpan.FromSeconds(3)`), never an unbounded join, unless the current thread is
@@ -497,9 +511,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      `new TextFail(Name, "converter link failed")` as the cause and queues
      `Fail(reason, "converter failure")` through `deferTerminal` (default
      `ThreadPool.QueueUserWorkItem`; tests pass `work => work()` for an inline deterministic
-     action). The pump records the terminal reason, finishes or abandons the current iteration,
-     and only then invokes `deferTerminal`; it does not touch the link afterwards. `PumpForTests()`
-     returns immediately after invoking `deferTerminal`;
+     action); the deferred action re-checks `IsStarted && !_stopping` so a stop that won the race
+     stays a normal stop. The pump records the terminal reason, finishes or abandons the current
+     iteration, and only then invokes `deferTerminal`; it does not touch the link afterwards.
+     `PumpForTests()` returns immediately after invoking `deferTerminal`;
    - handshake: use one dedicated `LinkRequestHandler` (`_handshakeHandler`) and one dedicated poll
      handler (`_pollHandler`), so neither consumes a data-pool slot; keep at most one handshake
      segment in flight; on retry call `Cancel()` on the previous handler, wait a bounded number of
@@ -529,7 +544,10 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
      retries;
    - a data segment whose inner request is lost is reclaimed after `inner.RequestTtl`; the DM
      retransmits its packet in a new segment;
-   - `internal void PumpForTests()` runs one pump iteration synchronously;
+   - `internal void PumpForTests()` runs one pump iteration synchronously and sets
+     `PumpThreadIdForTests` to the calling thread;
+   - `internal int PumpThreadIdForTests { get; }` is set when the pump thread starts or, in manual
+     mode, when `PumpForTests` runs;
    - `internal int InFlightSegmentCountForTests`, `internal int OutstandingPollCountForTests`, and
      `internal bool HandshakeAcceptedForTests` expose only what tests must observe.
 2. Create `Tests/Pontifex.Factory.Tests/RRConverter/Harness/FakeRRUnreliableNetwork.cs` with:
@@ -570,6 +588,9 @@ a bounded data pipeline over the inner `RRUnreliable` client from one pump threa
    - one request frame is sent once after `Request` returns `Ok`;
    - a downlink response is delivered to the outer handler in order; use
      `PumpGateForTests` and bounded events to observe callbacks deterministically;
+   - a production-pump affinity case (`startPumpThread: true`) asserts every outbound
+     `inner.Request`/`IRRUnreliableResponse.Response`/`SetMessageCount` thread id equals
+     `PumpThreadIdForTests` and differs from the test thread;
    - a lost poll is replaced after the watchdog deadline by cancelling the old handler;
    - a held poll timeout produces a keepalive and a replacement poll;
    - `OutstandingPollCountForTests` never exceeds one across idle, active, and loss scenarios;
@@ -626,10 +647,10 @@ answers every incoming segment with a valid downlink batch.
      `HoldMilliseconds`;
    - `public override int MessageMaxByteSize => RRConverterProtocol.OuterMessageMaxByteSize(inner.MessageMaxByteSize)`;
    - `protected override bool StartCarrier()`: `StartDispatch()`; `inner.Init(linkHandler)`;
-     `inner.Start(reason => ThreadPool.QueueUserWorkItem(_ => { if (IsStarted && !_stopping)
-     Fail(reason, "inner transport stopped"); }))`; the queue avoids running the outer stop under
-     the inner lifecycle lock; if any step fails, stop dispatch and return `false`; then start the
-     pump thread unless `startPumpThread` is false;
+     `inner.Start(reason => deferTerminal(() => { if (IsStarted && !_stopping)
+     Fail(reason, "inner transport stopped"); }))`; the deferral avoids running the outer stop
+     under the inner lifecycle lock and is inline in tests; if any step fails, stop dispatch and
+     return `false`; then start the pump thread unless `startPumpThread` is false;
    - `protected override void StopCarrier(StopReason reason)`: set a stopping flag; stop the inner
      first; signal the pump and wait for its exit with a bounded wait
      (`TimeSpan.FromSeconds(3)`), never an unbounded join, unless the current thread is the pump
@@ -698,7 +719,10 @@ answers every incoming segment with a valid downlink batch.
      from the registry, disposes its inbox/uplink/downlink queues, link, and handle, and calls
      `OnSessionClosed(source)`; the other sessions keep running;
    - reaping calls `OnSessionClosed(source)` after removing and disposing the converter session;
-   - `internal void PumpForTests()` runs one pump iteration synchronously;
+   - `internal void PumpForTests()` runs one pump iteration synchronously and sets
+     `PumpThreadIdForTests` to the calling thread;
+   - `internal int PumpThreadIdForTests { get; }` is set when the pump thread starts or, in manual
+     mode, when `PumpForTests` runs;
    - `internal int SessionCountForTests` exposes the registry count for the no-session assertions;
    - no per-segment timer, no per-session pump thread, no server-global mutable batch array: the
      pump thread owns one reusable batch array and reuses it for every session.
@@ -713,9 +737,10 @@ answers every incoming segment with a valid downlink batch.
    - a poll after reaping is rejected without creating a session;
    - a repeated handshake for a live endpoint (a lost accepted response) is answered with
      `HandshakeAccepted`, leaves `SessionCountForTests == 1`, and a request on it still works;
-   - two clients run interleaved; the fake network's recorded thread ids prove every server
-     `link.Pump`, inner `Response`, `SetMessageCount`, and held-handle call runs on the server pump
-     thread, while `OnRequested` only enqueues;
+   - two clients run interleaved in a production-pump fixture (`startPumpThread: true`); the fake
+     network's recorded thread ids prove every server inner `Response`, `SetMessageCount`, and
+     held-handle call equals `PumpThreadIdForTests` and differs from the test thread, while
+     `OnRequested` runs on the carrier thread, differs from the pump thread, and only enqueues;
    - a full uplink queue returns `BufferOverflow` to the application's `Response`, releases the
      frame, and a later response after the queue drains returns `Ok`;
    - downlink batching uses `SetMessageCount` and delivers two ordered responses;
@@ -805,6 +830,7 @@ convert end-to-end over the fake inner network.
      transports are the expected wrappers;
    - the converter's returned factory rejects a transport of the wrong type with
      `ArgumentException` (`Assert.Throws<ArgumentException>(() => conversion())`);
+   - `typeof(RRUnreliableToRRReliableConverter).IsPublic` is true;
    - a handshake failure leaves the transport invalid (`IsValid == false`).
    Record every test in `Coverage.md`.
 5. Update `Coverage.md` and add the converter contract link to `README.md`.
@@ -859,7 +885,9 @@ the production pump and bounded events, proving the public dispatch, role wiring
    - assert both converted transports report `TransportType.RRReliable`;
    - assert the production pump starts without `PumpForTests`;
    - use bounded timeouts and explicit events, never arbitrary sleeps.
-2. Run the test and record the result.
+2. Walk `Tests/RULES.md` CHECK-01 through CHECK-12 for the new Direct suite and record the
+   evidence for each item; fix any documentation or structure gap.
+3. Run the test and record the result.
 
 **Verification.**
 
@@ -902,17 +930,18 @@ convert → `Init` the converted server → start.
    - a delivery-report-only inbound segment, a keepalive-only poll/response, and a small
      single-chunk data segment (32 bytes of payload) are each measured on both the client and the
      server side and report bytes per segment; assert each is
-     at or below the absolute ceiling committed in the test source (start at 4096 bytes per
-     segment, including the per-emission clone and control-frame construction; lower it only with a
-     measured justification in a test comment) and include the measured value in the assertion
-     message;
+     at or below the absolute ceiling committed in the test source. Start at 4096 bytes per
+     segment, including the per-emission clone and control-frame construction; after the first
+     measured run, replace it with the measured value plus 25 percent (rounded up) and record the
+     number and reasoning in a test comment. Include the measured value in the assertion message;
    - a 1000-segment warm-up followed by a 10000-segment steady-state small-payload run reports
      bytes per segment and asserts the same absolute ceiling. Drive the two-link pair so delivery
      reports bound the in-flight window, or measure inbound-only segments; a single outbound-only
      link would hit the DM's 5000-delivery dispatcher capacity.
    - a burst probe schedules more than `MaxOutstandingChunks` worth of frames, asserts the link
-     defers scheduling instead of overflowing the dispatcher, and asserts the outstanding-chunk
-     count stays at or below the cap.
+     defers scheduling instead of overflowing the dispatcher, and asserts
+     `OutstandingChunksForTests` stays at or below the cap and `DeliveryFailureCountForTests` does
+     not grow.
    - a large-frame measurement is reported separately and is not part of the ceiling gate.
    Under `#if DEBUG`, assert only that the measured values are non-negative and attach them, so the
    solution-wide Debug run stays deterministic; under `#else`, assert the zero and ceiling values.
@@ -989,7 +1018,7 @@ complete, and the full affected test set is green.
    has all four fields; section 4 states the scheme, the negotiation name `rr-converter`, and the
    version `1`; section 1.1 lists all three RR specifications; the first line is
    `# RRUnreliableToRRReliableConverter Specification`; the file is UTF-8 with LF endings and a
-   trailing newline; and every fenced block declares `csharp`, `text`, or `bash`.
+   trailing newline; and every fenced block declares `csharp`, `text`, `mermaid`, or `bash`.
 3. Update `Tests/Pontifex.Factory.Tests/RRConverter/README.md` and `Coverage.md` to describe the
    current tree, groups, categories, every main-suite test, planned gaps, and deferred-by-design
    entries. Ensure the allocation facet is linked and the main run command excludes it. Walk
