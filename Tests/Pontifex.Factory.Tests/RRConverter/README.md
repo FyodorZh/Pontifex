@@ -33,8 +33,9 @@ others. The suite file names abbreviate the group by its first component.
   the physical segment protocol, the control envelopes, the handshake and pump constants, and the
   size formulas.
 - [RRConverterLink.cs](../../../Pontifex/Converters/RRUnreliable/Link/RRConverterLink.cs) — the
-  transport-independent delivery link: the bounded send queue, the anchored sorter, outstanding
-  chunk accounting, and the clone that protects the delivery-manager retransmission buffer.
+  transport-independent delivery link: the bounded send queue, the ordered base the link uses,
+  outstanding chunk accounting, and the clone that protects the delivery-manager retransmission
+  buffer.
 - [RRUnreliableToRRReliableClient.cs](../../../Pontifex/Converters/RRUnreliable/RRUnreliableToRRReliableClient.cs)
   — the client wrapper: the handshake, the pre-handshake queue, the long poll, the bounded data
   pipeline, handler reclamation, and the pump-thread teardown.
@@ -44,7 +45,8 @@ others. The suite file names abbreviate the group by its first component.
   pump-thread teardown.
 - [DeliverySorter.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySorter.cs) and
   [DeliverySortingManager.cs](../../../Pontifex/Utils/DeliveryManager/Sorting/DeliverySortingManager.cs)
-  — the anchored ordering mode the link uses.
+  — the ordering layer the link uses, with its expected first id set to the delivery manager's
+  first delivery id.
 - [RRReliableFrame.cs](../../../Pontifex/Implementations/RR/Reliable/RRReliableFrame.cs) — the
   largest reliable frame header that the outer maximum must leave room for.
 - [RRUnreliableFrame.cs](../../../Pontifex/Implementations/RR/Unreliable/RRUnreliableFrame.cs) —

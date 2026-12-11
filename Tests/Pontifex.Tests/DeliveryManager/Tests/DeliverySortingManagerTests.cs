@@ -187,10 +187,10 @@ namespace Pontifex.Tests.Delivery
         }
 
         [Test]
-        public void GapInSequence_FiresFailedToSort()
+        public void FirstIdArrivesLate_BothDeliveredInOrder()
         {
-            // Transport reordering causes non-sequential DeliveryId delivery:
-            // packet 2 arrives before packet 1 → sorter advances past DeliveryId(1)
+            // Transport reordering delivers packet 2 before packet 1. The sorter's expected base is
+            // the delivery manager's first id, so packet 2 is held until packet 1 arrives.
             var inner = NewManager();
             var sorted = NewSortingManager(inner);
             var sender = NewManager();
@@ -204,28 +204,35 @@ namespace Pontifex.Tests.Delivery
             sender.ScheduleDelivery(DataList(2), out _); // DeliveryId=2
             var msg2batch = CaptureAll(sender, t0 + TimeSpan.FromMilliseconds(50));
             Assert.That(msg2batch, Has.Count.EqualTo(1));
+
+            var received = new List<DeliveryId>();
+            sorted.Received += (id, d) => { received.Add(id); d.Release(); };
 
             bool failed = false;
             sorted.FailedToSort += () => failed = true;
 
-            // deliver packet 2 first (reordered) — guaranteed by separate captures
+            // deliver packet 2 first (reordered) — it is held because the base id 1 is missing
             var msg2 = msg2batch[0];
             msg2.AddRef();
             inner.ProcessIncoming(msg2);
 
-            // now deliver packet 1 — the sorter has advanced past DeliveryId(2), so Push(1) is rejected
+            Assert.That(received, Is.Empty, "the later id must not be delivered ahead of the base id");
+
+            // now deliver packet 1 — the gap fills and both messages are delivered in order
             var msg1 = msg1batch[0];
             msg1.AddRef();
             inner.ProcessIncoming(msg1);
 
-            Assert.That(failed, Is.True);
+            Assert.That(failed, Is.False);
+            Assert.That(received.Count, Is.EqualTo(2));
+            Assert.That(received[0], Is.EqualTo(new DeliveryId(1)));
+            Assert.That(received[1], Is.EqualTo(new DeliveryId(2)));
         }
 
         [Test]
-        public void AfterGap_SorterStillDeliversLaterMessages()
+        public void LateFirstId_ThenLaterMessagesStayOrdered()
         {
-            // A rejected push fires FailedToSort but does NOT kill the sorter.
-            // Future messages with higher IDs are still accepted and delivered.
+            // A late first id fills its gap and the sequence continues in order afterwards.
             var inner = NewManager();
             var sorted = NewSortingManager(inner);
             var sender = NewManager();
@@ -240,22 +247,21 @@ namespace Pontifex.Tests.Delivery
             var msg2batch = CaptureAll(sender, t0 + TimeSpan.FromMilliseconds(50));
             Assert.That(msg2batch, Has.Count.EqualTo(1));
 
-            // deliver packet 2 first — sorter advances past DeliveryId=1
+            var received = new List<DeliveryId>();
+            sorted.Received += (id, d) => { received.Add(id); d.Release(); };
+
+            // deliver packet 2 first, then the missing packet 1
             var msg2 = msg2batch[0];
             msg2.AddRef();
             inner.ProcessIncoming(msg2);
 
-            // deliver packet 1 — Push(1) is rejected because the sorter has advanced past DeliveryId(2)
             var msg1 = msg1batch[0];
             msg1.AddRef();
             inner.ProcessIncoming(msg1);
 
-            // sorter is NOT dead — send a new message with higher DeliveryId
+            // a new message with the next delivery id is accepted and delivered
             sender.ScheduleDelivery(DataList(3), out _); // DeliveryId=3
             var third = CaptureAll(sender);
-
-            int receivedAfterGap = 0;
-            sorted.Received += (_, d) => { receivedAfterGap++; d.Release(); };
 
             foreach (var msg in third)
             {
@@ -263,7 +269,10 @@ namespace Pontifex.Tests.Delivery
                 inner.ProcessIncoming(msg);
             }
 
-            Assert.That(receivedAfterGap, Is.EqualTo(1));
+            Assert.That(received.Count, Is.EqualTo(3));
+            Assert.That(received[0], Is.EqualTo(new DeliveryId(1)));
+            Assert.That(received[1], Is.EqualTo(new DeliveryId(2)));
+            Assert.That(received[2], Is.EqualTo(new DeliveryId(3)));
         }
 
         [Test]

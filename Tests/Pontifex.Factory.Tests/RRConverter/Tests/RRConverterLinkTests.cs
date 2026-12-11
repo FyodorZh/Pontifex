@@ -68,7 +68,7 @@ public sealed class RRConverterLinkTests
         harness.DeliverAllAToB();
 
         Assert.That(harness.DeliveredToB, Is.Empty,
-            "the anchored sorter must hold id 2 until id 1 arrives");
+            "the sorter must hold id 2 until id 1 arrives");
         Assert.That(harness.B.IsFailedForTests, Is.False,
             "a missing id is held normally and is not a sort failure");
 
@@ -212,7 +212,7 @@ public sealed class RRConverterLinkTests
     }
 
     [Test]
-    public void ProcessIncoming_WhenAnIdOlderThanTheAnchoredBaseArrives_FailsTheLink()
+    public void ProcessIncoming_WhenAnIdOlderThanTheStartIdArrives_FailsTheLink()
     {
         using var harness = new LinkPairHarness(new MemoryRental());
 

@@ -6,16 +6,25 @@ namespace Pontifex.Tests.Delivery
     [Category("DeliveryManager")]
     public sealed class DeliverySorterTests
     {
-        private DeliverySorter<string> Create() => new DeliverySorter<string>(DeliveryId.Zero);
+        private DeliverySorter<string> Create() => new DeliverySorter<string>(DeliveryId.Zero.Next);
 
         [Test]
-        public void FirstPush_SetsExpectedId()
+        public void FirstPush_AheadOfTheExpectedFirstId_IsHeldUntilItArrives()
         {
             var sorter = Create();
-            Assert.That(sorter.Push(new DeliveryId(5), "five"), Is.True);
-            Assert.That(sorter.TryPop(out var id, out var data), Is.True);
-            Assert.That(id, Is.EqualTo(new DeliveryId(5)));
-            Assert.That(data, Is.EqualTo("five"));
+
+            Assert.That(sorter.Push(new DeliveryId(2), "two"), Is.True);
+            Assert.That(sorter.TryPop(out _, out _), Is.False,
+                "id 2 must be held until the expected first id 1 arrives");
+
+            Assert.That(sorter.Push(new DeliveryId(1), "one"), Is.True);
+            Assert.That(sorter.TryPop(out var first, out var firstData), Is.True);
+            Assert.That(first, Is.EqualTo(new DeliveryId(1)));
+            Assert.That(firstData, Is.EqualTo("one"));
+
+            Assert.That(sorter.TryPop(out var second, out var secondData), Is.True);
+            Assert.That(second, Is.EqualTo(new DeliveryId(2)));
+            Assert.That(secondData, Is.EqualTo("two"));
         }
 
         [Test]
@@ -64,7 +73,7 @@ namespace Pontifex.Tests.Delivery
         [Test]
         public void PastId_Rejected()
         {
-            var sorter = Create();
+            var sorter = new DeliverySorter<string>(new DeliveryId(5));
             sorter.Push(new DeliveryId(5), "five");
             sorter.TryPop(out _, out _);
 
@@ -106,7 +115,7 @@ namespace Pontifex.Tests.Delivery
         [Test]
         public void DuplicateIdAfterPop_SecondPopFiresOnErrorWithIds()
         {
-            var sorter = Create();
+            var sorter = new DeliverySorter<string>(new DeliveryId(5));
             sorter.Push(new DeliveryId(5), "a");
             sorter.Push(new DeliveryId(5), "b");
 
@@ -125,10 +134,10 @@ namespace Pontifex.Tests.Delivery
         }
 
         [Test]
-        public void FirstMessageLowerThanStartId_Accepted()
+        public void FirstMessageBelowTheExpectedFirstId_Rejected()
         {
             var sorter = new DeliverySorter<string>(new DeliveryId(100));
-            Assert.That(sorter.Push(new DeliveryId(50), "fifty"), Is.True);
+            Assert.That(sorter.Push(new DeliveryId(50), "fifty"), Is.False);
         }
 
         [Test]
@@ -167,7 +176,7 @@ namespace Pontifex.Tests.Delivery
         [Test]
         public void SameIdAfterPop_AcceptedForNextSequence()
         {
-            var sorter = Create();
+            var sorter = new DeliverySorter<string>(new DeliveryId(5));
             sorter.Push(new DeliveryId(5), "a");
             sorter.TryPop(out _, out _);
 
@@ -176,13 +185,13 @@ namespace Pontifex.Tests.Delivery
         }
 
         [Test]
-        public void AnchoredMode_KeepsTheStartIdAsTheExpectedBase()
+        public void ExpectedFirstId_IsTheBaseFromConstruction()
         {
-            var sorter = new DeliverySorter<string>(DeliveryId.Zero.Next, anchorToStartId: true);
+            var sorter = new DeliverySorter<string>(DeliveryId.Zero.Next);
 
             Assert.That(sorter.Push(new DeliveryId(2), "b"), Is.True);
             Assert.That(sorter.TryPop(out _, out _), Is.False,
-                "id 2 must be held until the anchored base id 1 arrives");
+                "id 2 must be held until the expected base id 1 arrives");
 
             Assert.That(sorter.Push(new DeliveryId(1), "a"), Is.True);
             Assert.That(sorter.TryPop(out var id1, out var data1), Is.True);
@@ -193,7 +202,7 @@ namespace Pontifex.Tests.Delivery
             Assert.That(data2, Is.EqualTo("b"));
 
             Assert.That(sorter.Push(new DeliveryId(1), "old"), Is.False,
-                "an id older than the anchored base must be rejected");
+                "an id older than the expected base must be rejected");
         }
     }
 }

@@ -125,20 +125,20 @@
 
 | Test | Contract clause / behaviour | What it proves | Non-extractable notes |
 |---|---|---|---|
-| `FirstPush_SetsExpectedId` | The first push establishes the expected id. | A fresh sorter accepts the first parcel and exposes it in order. | Constructed with `DeliveryId.Zero`; the first id overrides the initial expectation. |
+| `FirstPush_AheadOfTheExpectedFirstId_IsHeldUntilItArrives` | The expected first id is fixed at construction. | An id above the expected base is buffered and not popped until the base arrives; then both pop in order. | Constructed with `DeliveryId.Zero.Next`; a lost first frame leaves a gap instead of redefining the base. |
 | `SequentialPushPop_Works` | In-order pushes pop in order. | The happy path advances one id at a time. | — |
 | `AheadIdsBuffered_PoppedInOrder` | Out-of-order arrivals are buffered and released in order. | The priority buffer restores order. | Pushes 1, 3, 2. |
 | `TryPop_WhenNextMissing_ReturnsFalse` | A missing next id blocks the later buffered ids. | `TryPop` never skips a gap. | After popping 1, only 3 is buffered. |
-| `PastId_Rejected` | Ids below the expected id are rejected. | Stale parcels do not re-enter the stream. | Push 5, pop, then push 3. |
+| `PastId_Rejected` | Ids below the expected id are rejected. | Stale parcels do not re-enter the stream. | Constructed with `new DeliveryId(5)`; push 5, pop, then push 3. |
 | `AfterClear_PushReturnsFalse` | `Clear` permanently disables the sorter for pushes. | The sorter is not reusable after reset. | A replacement sorter is required. |
 | `AfterClear_TryPopReturnsFalse` | `Clear` permanently disables the sorter for pops. | No buffered parcel survives a reset. | — |
 | `Clear_ReleasesAllAndSetsError` | `Clear` invokes the destructor for every buffered parcel. | Reset releases caller-owned parcels exactly once. | Two buffered parcels. |
-| `DuplicateIdAfterPop_SecondPopFiresOnErrorWithIds` | A buffered key below the advanced expectation raises `OnError` with both ids. | The sorter reports the expected id and the stale id. | Duplicate id 5 is accepted twice; the second pop observes 5 below expectation 6. |
-| `FirstMessageLowerThanStartId_Accepted` | The first message wins over the configured start id. | Start id is only an initial expectation for an empty sorter. | Start id 100, first push 50. |
+| `DuplicateIdAfterPop_SecondPopFiresOnErrorWithIds` | A buffered key below the advanced expectation raises `OnError` with both ids. | The sorter reports the expected id and the stale id. | Constructed with expected first id 5; id 5 is accepted twice and the second pop observes 5 below expectation 6. |
+| `FirstMessageBelowTheExpectedFirstId_Rejected` | An id below the expected first id is rejected. | The start id is a hard base, not an initial hint. | Start id 100, first push 50. |
 | `TryPop_WhenEmpty_ReturnsFalse` | Popping an empty sorter is harmless. | The sorter reports absence rather than throwing. | — |
 | `GapFill_ThenPopsInOrder` | Filling a gap unblocks the buffered sequence. | The sorter resumes after the missing id arrives. | Push 1, pop; buffer 3 and 4; push 2; pop 2, 3, 4. |
-| `SameIdAfterPop_AcceptedForNextSequence` | An id just consumed is stale; the next id is accepted. | Advance-by-one semantics are exact. | After popping 5, push 5 is rejected and push 6 is accepted. |
-| `AnchoredMode_KeepsTheStartIdAsTheExpectedBase` | Anchored mode assigns `_id = startId` and does not overwrite it on the first push. | With `DeliveryId.Zero.Next` as the start id, id `2` is held until id `1` arrives, then both pop in order; an id older than the base is rejected. | Used by `DeliverySortingManager(..., anchorToStartId: true)` for a delivery manager whose first delivery id is `1`, so a lost first frame leaves a gap instead of being skipped. The default mode is unchanged. |
+| `SameIdAfterPop_AcceptedForNextSequence` | An id just consumed is stale; the next id is accepted. | Advance-by-one semantics are exact. | Constructed with expected first id 5; after popping 5, push 5 is rejected and push 6 is accepted. |
+| `ExpectedFirstId_IsTheBaseFromConstruction` | The constructor's expected first id is the base and the first push never overwrites it. | With `DeliveryId.Zero.Next` as the expected first id, id `2` is held until id `1` arrives, then both pop in order; an id older than the base is rejected. | Used by `DeliverySortingManager` for a delivery manager whose first delivery id is `1`, so a lost first frame leaves a gap instead of being skipped. |
 
 ### DeliverySortingManager
 
@@ -149,8 +149,8 @@
 | `Clear_StopsFurtherProcessing` | `Clear` permanently stops the wrapper. | A cleared sorting manager drops subsequent inbound messages. | The underlying sorter is put into its error state. |
 | `DuplicateMessage_NotSentToSorter` | Duplicates are filtered before ordering. | The inner delivery manager deduplicates and the wrapper fires once. | The same wire message is processed twice. |
 | `BusyOrder_MultipleBatches_ReceivedInOrder` | A burst is delivered in strict id order. | The wrapper restores order across multiple buffered messages. | Ten messages, pushed 1–10. |
-| `GapInSequence_FiresFailedToSort` | Receiving a later id before an earlier one raises `FailedToSort`. | The wrapper reports an unrecoverable ordering gap. | Packet 2 is delivered before packet 1. |
-| `AfterGap_SorterStillDeliversLaterMessages` | A rejected push raises `FailedToSort` but does not kill the wrapper. | Later ids are still accepted and delivered. | A higher id is sent after the gap. |
+| `FirstIdArrivesLate_BothDeliveredInOrder` | An id that arrives before the expected base is held until the base fills the gap. | Packet 2 delivered before packet 1 is not delivered early and raises no `FailedToSort`; both arrive in order once packet 1 is processed. | Packet 2 is delivered before packet 1. The sorter's fixed base comes from the inner delivery manager's first id, so reordering is recovered rather than reported. |
+| `LateFirstId_ThenLaterMessagesStayOrdered` | Recovery from a late first id leaves the sequence aligned. | After packet 2 is held and packet 1 fills the gap, the next delivery id is also delivered in order. | A higher id is sent after the late base arrives. |
 | `AfterClear_FailedToSortFiresOnNextMessage` | After `Clear`, the next message raises `FailedToSort`. | Reset is observable through the event. | Two messages are delivered before `Clear` so the inbound dedup window is advanced. |
 
 ### MessageMerger
@@ -255,6 +255,11 @@
   (`Clear` on managers, dispatchers, packers, mergers, and sorters), and then asserts that the
   tracked pools have no live resources and no release errors. This enforces the buffer-ownership
   and release guarantees for the default suite run.
+- `DeliverySorter`/`DeliverySortingManager` assigns the expected first delivery id from the
+  inner manager's first id (`1`), so a reordered first packet is held instead of reported.
+  `FailedToSort` on a rejected push is proven by `AfterClear_FailedToSortFiresOnNextMessage`; the
+  sorter-level rejection is `DeliverySorterTests.PastId_Rejected` and the link-level propagation is
+  `RRConverterLinkTests.ProcessIncoming_WhenAnIdOlderThanTheStartIdArrives_FailsTheLink`.
 - The suite tests `internal` production types through `InternalsVisibleTo("Pontifex.Tests")`.
   This is an assembly-level seam, not reflection or private-state inspection.
 - `RetryDeliverySchedulerTests` uses a hand-written `StubDeliveryTask`; no mocking library is

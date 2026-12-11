@@ -4,6 +4,14 @@ using Actuarius.Collections;
 
 namespace Pontifex.Delivery
 {
+    /// <summary>
+    /// Reorders parcels by <see cref="DeliveryId"/> and releases them strictly in sequence.
+    /// </summary>
+    /// <remarks>
+    /// The caller supplies the expected first delivery id. A missing id holds every later id until
+    /// it arrives, so a lost first frame leaves a gap instead of redefining the sequence. An id
+    /// older than the expected base is rejected by <see cref="Push"/>.
+    /// </remarks>
     internal class DeliverySorter<TParcel>
     {
         private DeliveryId _id;
@@ -13,13 +21,14 @@ namespace Pontifex.Delivery
         public event UnexpectedIdCallback? OnError;
 
         private bool _hasError;
-        private bool _firstMessageReceived;
-        private readonly bool _anchorToStartId;
 
-        public DeliverySorter(DeliveryId startId, bool anchorToStartId = false)
+        /// <summary>
+        /// Initializes the sorter with the expected first delivery id.
+        /// </summary>
+        /// <param name="expectedFirstId">The delivery id the sequence starts at.</param>
+        public DeliverySorter(DeliveryId expectedFirstId)
         {
-            _anchorToStartId = anchorToStartId;
-            _id = anchorToStartId ? startId : startId.Next;
+            _id = expectedFirstId;
         }
 
         public void Clear(Action<TParcel> parcelDestructor)
@@ -36,12 +45,6 @@ namespace Pontifex.Delivery
             if (_hasError)
             {
                 return false;
-            }
-
-            if (!_anchorToStartId && !_firstMessageReceived)
-            {
-                _firstMessageReceived = true;
-                _id = id;
             }
 
             if (_id.CompareTo(id) <= 0)

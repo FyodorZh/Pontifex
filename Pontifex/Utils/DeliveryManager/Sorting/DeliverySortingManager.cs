@@ -18,12 +18,12 @@ namespace Pontifex.Delivery
         private readonly IDeliveryManagerUserSide _deliveryMan;
         private readonly DeliverySorter<UnionDataList> _sorter;
 
-        public DeliverySortingManager(IDeliveryManagerUserSide deliveryMan, bool anchorToStartId = false)
+        public DeliverySortingManager(IDeliveryManagerUserSide deliveryMan)
         {
             _deliveryMan = deliveryMan;
             _deliveryMan.Received += OnReceived;
 
-            _sorter = new DeliverySorter<UnionDataList>(DeliveryId.Zero.Next, anchorToStartId);
+            _sorter = new DeliverySorter<UnionDataList>(DeliveryId.Zero.Next);
             _sorter.OnError += (_, _) => OnFailedToSort();
         }
 

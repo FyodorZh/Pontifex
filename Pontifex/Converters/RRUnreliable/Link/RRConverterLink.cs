@@ -36,9 +36,9 @@ namespace Pontifex.Converters
     /// clone is the only converter-owned allocation on the emission path.
     /// </para>
     /// <para>
-    /// The sorter runs in anchored mode: the expected delivery id starts at the delivery manager's
-    /// first id (one) and is never overwritten by the first received id, so a lost first frame is
-    /// held until it is retransmitted instead of being skipped.
+    /// The sorter's expected first id is the delivery manager's first id (one) and is never
+    /// overwritten by the first received id, so a lost first frame is held until it is
+    /// retransmitted instead of being skipped.
     /// </para>
     /// </remarks>
     internal sealed class RRConverterLink
@@ -100,7 +100,7 @@ namespace Pontifex.Converters
 
             _dm = new DeliveryManager(dmMessageMaxByteSize, memory.ByteArraysPool,
                 memory.CollectablePool);
-            _sorting = new DeliverySortingManager(_dm, anchorToStartId: true);
+            _sorting = new DeliverySortingManager(_dm);
             _scheduler = new RetryDeliveryScheduler(
                 TimeSpan.FromMilliseconds(RRConverterProtocol.DeliveryRetryTimeoutMilliseconds),
                 RRConverterProtocol.DeliveryRetryBaseIntervalMilliseconds);
