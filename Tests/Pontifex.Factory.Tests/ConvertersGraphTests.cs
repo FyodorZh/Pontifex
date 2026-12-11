@@ -33,6 +33,35 @@ public sealed class ConvertersGraphTests
     }
 
     [Test]
+    public void Default_HasSingleConversionFromRRUnreliableToRRReliable()
+    {
+        Assert.That(
+            ConvertersGraph.Default.HasPath(
+                TransportType.RRUnreliable,
+                TransportType.RRReliable,
+                out int length),
+            Is.True);
+        Assert.That(length, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void Default_TryConvert_FromRRUnreliableToRRReliable_ReturnsAConverter()
+    {
+        Func<ITransport> conversion = ConvertersGraph.Default.TryConvert(
+            TransportType.RRUnreliable,
+            TransportType.RRReliable,
+            () => throw new InvalidOperationException("The inner transport must not be built by TryConvert."))!;
+
+        Assert.That(conversion, Is.Not.Null);
+    }
+
+    [Test]
+    public void Converter_IsPublic()
+    {
+        Assert.That(typeof(RRUnreliableToRRReliableConverter).IsPublic, Is.True);
+    }
+
+    [Test]
     public void Default_CoversEveryEnumValueIncludingTheHighest()
     {
         Array values = Enum.GetValues(typeof(TransportType));
