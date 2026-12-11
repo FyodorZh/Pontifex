@@ -36,6 +36,36 @@ public sealed class RRConverterLinkTests
     }
 
     [Test]
+    public void Pump_WhenTheOldestDeliveryIsTooFarBehind_DefersFurtherFramesUntilItIsReleased()
+    {
+        using var harness = new LinkPairHarness(new MemoryRental(), maxOutstandingIdSpan: 4);
+
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.That(harness.A.Enqueue(FrameOfSize(harness.Pool, 100)),
+                Is.EqualTo(SendResult.Ok));
+        }
+
+        Assert.That(harness.PumpA(), Is.EqualTo(RRConverterLinkStatus.Ok));
+
+        Assert.That(harness.AToB.Count, Is.EqualTo(4),
+            "ids 1..4 fit the span; id 5 would be four ids behind the oldest");
+        Assert.That(harness.A.QueuedFrameCountForTests, Is.EqualTo(2),
+            "frames that would exceed the span stay queued");
+
+        // Acknowledging the oldest delivery shrinks the span and releases one queued frame.
+        harness.DeliverPacketWithDeliveryIdAToB(1);
+        Assert.That(harness.PumpB(), Is.EqualTo(RRConverterLinkStatus.Ok));
+        harness.DeliverAllBToA();
+
+        Assert.That(harness.PumpA(), Is.EqualTo(RRConverterLinkStatus.Ok));
+
+        Assert.That(harness.A.QueuedFrameCountForTests, Is.EqualTo(1),
+            "exactly one frame is scheduled once the oldest id is released");
+        Assert.That(harness.A.IsFailedForTests, Is.False);
+    }
+
+    [Test]
     public void Pump_WhenTwoFramesAreEnqueued_DeliversBothInOrder()
     {
         using var harness = new LinkPairHarness(new MemoryRental());

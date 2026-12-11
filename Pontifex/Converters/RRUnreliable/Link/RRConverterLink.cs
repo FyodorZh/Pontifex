@@ -54,13 +54,14 @@ namespace Pontifex.Converters
             new Queue<UnionDataList>(RRConverterProtocol.SendQueueCapacity);
         private readonly object _sendLock = new object();
 
-        private readonly ushort[] _chunkCounts = new ushort[ushort.MaxValue + 1];
+        private readonly ChunkCounts _chunkCounts = new ChunkCounts();
+        private readonly int _maxOutstandingIdSpan;
         private readonly int _singleChunkMaxByteSize;
         private readonly int _multiChunkMaxByteSize;
         private readonly DmOutputConsumer _dmOutputConsumer;
 
         private IConsumer<UnionDataList>? _dmPackets;
-        private int _outstandingChunks;
+        private DeliveryId _nextDeliveryId = DeliveryId.Zero;
         private int _deliveryFailureCount;
         private bool _cleared;
         private volatile bool _failed;
@@ -73,12 +74,22 @@ namespace Pontifex.Converters
         /// <param name="dmMessageMaxByteSize">The delivery-manager packet maximum.</param>
         /// <param name="onUserFrame">The ordered user-frame callback. It takes ownership of the
         /// frame and must release it on every path.</param>
+        /// <param name="maxOutstandingIdSpan">The largest distance between the oldest outstanding
+        /// delivery id and the next scheduled id. Scheduling pauses beyond it.</param>
+        /// <exception cref="ArgumentOutOfRangeException">The span is below one.</exception>
         public RRConverterLink(IMemoryRental memory, ILogger logger, int dmMessageMaxByteSize,
-            Action<UnionDataList> onUserFrame)
+            Action<UnionDataList> onUserFrame,
+            int maxOutstandingIdSpan = RRConverterProtocol.MaxOutstandingIdSpan)
         {
+            if (maxOutstandingIdSpan < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxOutstandingIdSpan));
+            }
+
             _memory = memory;
             _logger = logger;
             _onUserFrame = onUserFrame;
+            _maxOutstandingIdSpan = maxOutstandingIdSpan;
             _singleChunkMaxByteSize = dmMessageMaxByteSize - 10;
             _multiChunkMaxByteSize = dmMessageMaxByteSize - 14;
             _dmOutputConsumer = new DmOutputConsumer(this);
@@ -123,10 +134,11 @@ namespace Pontifex.Converters
         /// <summary>
         /// Gets the number of dispatcher chunks the link currently considers outstanding.
         /// </summary>
-        internal int OutstandingChunksForTests => _outstandingChunks;
+        internal int OutstandingChunksForTests => _chunkCounts.Total;
 
         /// <summary>
-        /// Gets the number of deliveries that exhausted the retry budget.
+        /// Gets the number of deliveries the link dropped: one whose retry budget was exhausted, or
+        /// one whose id was still outstanding across the 16-bit id space.
         /// </summary>
         internal int DeliveryFailureCountForTests => _deliveryFailureCount;
 
@@ -235,8 +247,7 @@ namespace Pontifex.Converters
 
             _sorting.Clear();
             _dm.Clear();
-            Array.Clear(_chunkCounts, 0, _chunkCounts.Length);
-            _outstandingChunks = 0;
+            _chunkCounts.Clear();
         }
 
         private void DrainSendQueue()
@@ -257,9 +268,17 @@ namespace Pontifex.Converters
 
                 int estimatedChunks = EstimateChunks(frame.GetDataSize());
 
-                if (_outstandingChunks + estimatedChunks > RRConverterProtocol.MaxOutstandingChunks)
+                if (_chunkCounts.Total + estimatedChunks > RRConverterProtocol.MaxOutstandingChunks)
                 {
                     // Leave the frame queued and retry on the next pump.
+                    return;
+                }
+
+                if (_chunkCounts.SpanTo(_nextDeliveryId) >= _maxOutstandingIdSpan)
+                {
+                    // The oldest outstanding delivery is too far behind the next id. Scheduling
+                    // another frame would exhaust the peer's ordering window and could reuse a live
+                    // id, so the frame stays queued until the oldest delivery is released.
                     return;
                 }
 
@@ -284,8 +303,16 @@ namespace Pontifex.Converters
                     return;
                 }
 
-                _chunkCounts[deliveryId.Id] = (ushort)estimatedChunks;
-                _outstandingChunks += estimatedChunks;
+                _nextDeliveryId = deliveryId.Next;
+
+                if (!_chunkCounts.Add(deliveryId, estimatedChunks))
+                {
+                    // A stalled delivery has outlived the 16-bit id space, so this frame reuses its
+                    // id. The delivery manager drops it as a duplicate id and reports nothing for
+                    // it, so it must not be counted; the stale entry keeps its own release.
+                    _deliveryFailureCount += 1;
+                    _logger.e("Delivery id {0} is still outstanding; the frame is dropped", deliveryId);
+                }
             }
         }
 
@@ -318,12 +345,12 @@ namespace Pontifex.Converters
 
         private void OnDelivered(DeliveryId deliveryId)
         {
-            ReleaseChunks(deliveryId);
+            _chunkCounts.Release(deliveryId);
         }
 
         private void OnFailedToDeliver(DeliveryId deliveryId)
         {
-            ReleaseChunks(deliveryId);
+            _chunkCounts.Release(deliveryId);
             _deliveryFailureCount += 1;
             _logger.e("Delivery failed: {0}", deliveryId);
         }
@@ -339,21 +366,114 @@ namespace Pontifex.Converters
             _logger.e("Delivery sorter failed");
         }
 
-        private void ReleaseChunks(DeliveryId deliveryId)
+        /// <summary>
+        /// Tracks how many delivery-manager chunks every outstanding delivery occupies.
+        /// </summary>
+        /// <remarks>
+        /// A delivery enters the table when its frame is scheduled and leaves it as soon as its
+        /// chunks are released, so a released delivery is never retained as a zero entry and the
+        /// table is pre-sized to the chunk cap, which makes adding and removing an entry
+        /// allocation-free. The table also tracks the oldest live id: the link stops scheduling when
+        /// the next id is too far behind it, which keeps the peer's ordering window and the live-id
+        /// space intact.
+        /// </remarks>
+        private sealed class ChunkCounts
         {
-            int chunks = _chunkCounts[deliveryId.Id];
+            private readonly Dictionary<ushort, ushort> _counts =
+                new Dictionary<ushort, ushort>(RRConverterProtocol.MaxOutstandingChunks);
 
-            if (chunks == 0)
+            private DeliveryId _oldest;
+            private int _total;
+
+            /// <summary>
+            /// Gets the total number of chunks the table currently holds.
+            /// </summary>
+            public int Total => _total;
+
+            /// <summary>
+            /// Gets the distance from the oldest live id to <paramref name="nextDeliveryId"/>; zero
+            /// when the table is empty.
+            /// </summary>
+            /// <param name="nextDeliveryId">The id the next scheduled frame would receive.</param>
+            public int SpanTo(DeliveryId nextDeliveryId)
             {
-                return;
+                return _counts.Count == 0 ? 0 : nextDeliveryId - _oldest;
             }
 
-            _chunkCounts[deliveryId.Id] = 0;
-            _outstandingChunks -= chunks;
-
-            if (_outstandingChunks < 0)
+            /// <summary>
+            /// Records the chunk count of a newly scheduled delivery.
+            /// </summary>
+            /// <param name="deliveryId">The delivery-manager id of the scheduled frame.</param>
+            /// <param name="chunks">The estimated chunk count, clamped to the 255-chunk maximum.</param>
+            /// <returns><see langword="true"/> when the delivery was recorded; <see langword="false"/>
+            /// when the id is already present. The span guard makes that unreachable through the
+            /// link; the result exists so a future scheduling path cannot corrupt the ledger.</returns>
+            public bool Add(DeliveryId deliveryId, int chunks)
             {
-                _outstandingChunks = 0;
+                if (_counts.Count == 0)
+                {
+                    _oldest = deliveryId;
+                }
+
+                if (!_counts.TryAdd(deliveryId.Id, (ushort)chunks))
+                {
+                    return false;
+                }
+
+                _total += chunks;
+                return true;
+            }
+
+            /// <summary>
+            /// Removes a delivery; a released delivery is not retained as a zero entry.
+            /// </summary>
+            /// <param name="deliveryId">The delivery-manager id to remove.</param>
+            public void Release(DeliveryId deliveryId)
+            {
+                if (!_counts.Remove(deliveryId.Id, out ushort chunks))
+                {
+                    return;
+                }
+
+                _total -= chunks;
+
+                if (_counts.Count == 0)
+                {
+                    return;
+                }
+
+                if (deliveryId == _oldest)
+                {
+                    AdvanceOldest();
+                }
+            }
+
+            /// <summary>
+            /// Removes every delivery without releasing any buffer.
+            /// </summary>
+            public void Clear()
+            {
+                _counts.Clear();
+                _oldest = DeliveryId.Zero;
+                _total = 0;
+            }
+
+            /// <summary>
+            /// Moves the oldest marker to the next live id. The delivery manager allocates ids in
+            /// sequence, so every id between two live ids was scheduled and either released or is
+            /// still present; each step is therefore amortised across the releases that caused it.
+            /// </summary>
+            private void AdvanceOldest()
+            {
+                DeliveryId candidate = _oldest;
+
+                do
+                {
+                    candidate = candidate.Next;
+                }
+                while (!_counts.ContainsKey(candidate.Id));
+
+                _oldest = candidate;
             }
         }
 

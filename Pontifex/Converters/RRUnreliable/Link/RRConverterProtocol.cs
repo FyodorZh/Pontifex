@@ -100,6 +100,19 @@ namespace Pontifex.Converters
         /// </summary>
         public const int MaxOutstandingChunks = 512;
 
+        /// <summary>
+        /// The largest distance between the oldest outstanding delivery id and the next id the link
+        /// may schedule.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="DeliveryId"/> comparisons are only valid within half of the 16-bit range
+        /// (32,767), and the peer's sorter rejects an id that far from its expected base. Stopping
+        /// scheduling at this span keeps the peer's ordering window intact and keeps a live id from
+        /// being reused after the full 65,535-id cycle. The value leaves a margin below the
+        /// half-range.
+        /// </remarks>
+        public const int MaxOutstandingIdSpan = 30000;
+
         /// <summary>Capacity of the delivery-manager retransmission dispatcher.</summary>
         public const int DmDispatcherCapacity = 5000;
 

@@ -99,12 +99,15 @@ internal sealed class LinkPairHarness : IDisposable
     private DateTime _now = Start;
     private bool _disposed;
 
-    public LinkPairHarness(IMemoryRental memory, int dmMessageMaxByteSize = 256)
+    public LinkPairHarness(IMemoryRental memory, int dmMessageMaxByteSize = 256,
+        int maxOutstandingIdSpan = RRConverterProtocol.MaxOutstandingIdSpan)
     {
         _memory = memory;
 
-        A = new RRConverterLink(memory, VoidLogger.Instance, dmMessageMaxByteSize, OnUserFrameA);
-        B = new RRConverterLink(memory, VoidLogger.Instance, dmMessageMaxByteSize, OnUserFrameB);
+        A = new RRConverterLink(memory, VoidLogger.Instance, dmMessageMaxByteSize, OnUserFrameA,
+            maxOutstandingIdSpan);
+        B = new RRConverterLink(memory, VoidLogger.Instance, dmMessageMaxByteSize, OnUserFrameB,
+            maxOutstandingIdSpan);
     }
 
     public RRConverterLink A { get; }

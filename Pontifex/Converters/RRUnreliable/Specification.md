@@ -141,6 +141,7 @@ by the converter itself.
 | `OutboxCapacity` | `int`, frames | yes | `1024` | Bound of a session uplink queue. |
 | `DmOutputQueueCapacity` | `int`, packets | yes | `4096` | Bound of a link output queue and of a session downlink queue. |
 | `MaxOutstandingChunks` | `int`, chunks | yes | `512` | Dispatcher chunks one link schedules before it defers further frames. |
+| `MaxOutstandingIdSpan` | `int`, ids | yes | `30000` | Largest distance between the oldest outstanding delivery id and the next scheduled id; scheduling pauses beyond it. |
 | `DmDispatcherCapacity` | `int`, deliveries | yes | `5000` | Capacity of the delivery-manager retransmission dispatcher. |
 | `DmDeduplicatorCapacity` | `int`, wire ids | yes | `1024` | Capacity of the delivery-manager inbound deduplication window. |
 | `DeliveryRetryTimeoutMilliseconds` | `int`, ms | yes | `30000` | Retry budget of one delivery-managed message. |
@@ -152,7 +153,8 @@ by the converter itself.
 Both peers **MUST** report the same `MessageMaxByteSize`. A mismatch **MUST** be rejected during
 the handshake. `RequestTtl` **MUST** be inherited from `inner.RequestTtl`. `ResponseTtl` **MUST**
 be inherited from `inner.ResponseTtl`. `MaxOutstandingChunks` **MUST** stay below both
-`DmDispatcherCapacity` and `DmDeduplicatorCapacity`.
+`DmDispatcherCapacity` and `DmDeduplicatorCapacity`. `MaxOutstandingIdSpan` **MUST** stay below
+`32767`, half of the 16-bit delivery-id range.
 
 The delivery-manager maximum is `inner.MessageMaxByteSize - 5`. Its multi-chunk payload limit is
 that value minus the multi-chunk overhead of `10` and the safety margin of `4`. The equal-peer
@@ -258,7 +260,7 @@ one delivery and keep the link healthy. A delivery-dispatcher overflow is report
 | Endpoint identity as session identity | Shared §6.2 (Server association and routing) treats `IEndPoint` as routing metadata, not as a session. | The unreliable server has no other per-client identity. | A second client that reuses a live endpoint is treated as a handshake retry and shares the session state. | A handler may receive requests from a reused endpoint under the original session. |
 | Local capacity exhaustion | Reliable §10 (Delivery guarantees) requires an attempt for every accepted request until it is terminal. | The delivery-manager retry budget can expire. | One delivery is dropped, the outer TTL reports `Finish(Failed)`, and the link stays healthy. | A handler observes one missing frame and one later terminal completion. |
 | `ChainFail` terminal reasons | Shared §7.4 (Stop ordering and failure) fixes invalidation and one `onStopped`, not the reason wrapper. | `Fail(cause, text)` wraps every cause in `ChainFail`. | `onStopped` receives one `ChainFail` whose `Reason` is the cause. | A handler inspects `Reason` and not the wrapper type. |
-| Delivery-manager id wrap | Reliable §10 (Delivery guarantees) suppresses duplicates within the documented scope. | `DeliveryId` is 16-bit and wraps after `65535`. | Ordering survives a wrap within half the range; a stall above `32767` deliveries breaks the order. | A handler tolerates a delivery gap no longer than the retry budget. |
+| Delivery-manager id wrap | Reliable §10 (Delivery guarantees) suppresses duplicates within the documented scope. | `DeliveryId` is 16-bit, and its comparisons are only valid within half of that range. | The link pauses scheduling when the oldest outstanding delivery is `MaxOutstandingIdSpan` behind the next id, so the peer's ordering window is never exceeded and a live id is never reused. Uplink resumes when the oldest delivery is released, at most the retry budget. | A handler tolerates a send rejection while the send queue is full and a pause no longer than the retry budget. |
 | Deduplication wire-chunk wrap | Reliable §10 (Delivery guarantees) suppresses duplicates within the documented scope. | The wire chunk id is 16-bit and the deduplicator window holds `1024` entries. | A packet older than the window is treated as a duplicate and dropped; the sender retransmits. | A handler observes no duplicate and no reordered frame. |
 | Completed-window limit | Reliable §10 (Delivery guarantees) suppresses duplicates for the documented session scope. | The reused core records every terminal client-local id in a 65,536-bit per-session bitmap. | After 65,536 terminal requests the session is full and rejects new requests. | A handler tolerates a rejection at the cap and a fresh session. |
 | Live-client reaping | Reliable §6.5 and §10 (Pending window and TTLs, Delivery guarantees) attempt a request until terminal. | The server reaps a session idle beyond `SessionIdleTimeoutMilliseconds`. | A reaped live client loses its pending request and its segments are refused until it re-handshakes. | A handler receives `OnSessionClosed` and no later handle for that source. |
@@ -285,7 +287,7 @@ growth.
 | Logging | Only failure paths log; the success path logs nothing and formats nothing. |
 | Wire correlation of the reliable type | Unchanged; the converter adds no header, so the outer maximum excludes only the reliable header and the list-count byte. |
 | Completion transport | Unchanged; finish, reject, and cancel frames are delivery-managed payloads on the same link as responses. |
-| Allocation strategy | Pre-sized queues, a fixed handler pool, one 65,536-entry `ushort` chunk table per link, reused fields, and no lambda, LINQ, closure, boxing, or string formatting on the success path. |
+| Allocation strategy | Pre-sized queues, a fixed handler pool, a pre-sized outstanding-chunk map per link that drops a delivery as soon as it is released, reused fields, and no lambda, LINQ, closure, boxing, or string formatting on the success path. |
 | Per-emission clone | The link clones each emitted delivery-managed packet with `UnionDataList.Clone` and releases the delivery manager's retained reference before forwarding it. |
 | Control-frame cost | One control `UnionDataList` per handshake segment, poll, and keepalive; the cost is inside the measured ceiling. |
 | Measured budget | The budget covers the link, both pumps, the delivery manager, the sorter, `UnionDataList` pooling, the inner transport, and the per-emission clone; the reused core's callback and dispatch threads are excluded. |
@@ -328,6 +330,8 @@ growth.
 - [ ] Requeue only the unsent batch remainder, keep the chunk cap below both delivery-manager
       capacities, drop one delivery on `FailedToDeliver` and on a dispatcher overflow, and fail
       the link only on a sorter or schedule failure.
+- [ ] Pause scheduling when the oldest outstanding delivery id is `MaxOutstandingIdSpan` behind
+      the next id, so the peer's ordering window and the live-id space are never exhausted.
 - [ ] Queue an outer frame until acceptance, release it afterwards or at its age limit, cancel
       and reclaim a bound handler after `RequestTtl`, reap an idle session, keep the endpoint as
       the only session identity, close only the affected session, and call `OnSessionClosed` once.
