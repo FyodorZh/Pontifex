@@ -69,7 +69,6 @@ public sealed class RRConverterProtocolTests
         Assert.That(RRConverterProtocol.IsDmPacket(control), Is.False);
         Assert.That(RRConverterProtocol.IsDmPacket(empty), Is.False);
         Assert.That(RRConverterProtocol.IsDmPacket(byteFirst), Is.False);
-        Assert.That(RRConverterProtocol.IsDmPacket(null!), Is.False);
     }
 
     [Test]

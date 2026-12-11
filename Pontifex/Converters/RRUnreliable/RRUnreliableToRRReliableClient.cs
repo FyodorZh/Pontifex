@@ -111,11 +111,6 @@ namespace Pontifex.Converters
             : base(inner.Name, inner.ServerEndPoint, inner.RequestTtl, loggerOverride ?? inner.Log,
                 memoryOverride ?? inner.Memory, timerFactory)
         {
-            if (inner is null)
-            {
-                throw new ArgumentNullException(nameof(inner));
-            }
-
             if (handlerPoolCapacity < 1)
             {
                 throw new ArgumentOutOfRangeException(nameof(handlerPoolCapacity));
@@ -280,13 +275,8 @@ namespace Pontifex.Converters
         {
             if (!IsRunningUnsafe)
             {
-                frame?.Release();
+                frame.Release();
                 return _stopping || !IsValid ? SendResult.Error : SendResult.NotConnected;
-            }
-
-            if (frame is null)
-            {
-                return SendResult.InvalidMessage;
             }
 
             if (_handshakeAccepted)

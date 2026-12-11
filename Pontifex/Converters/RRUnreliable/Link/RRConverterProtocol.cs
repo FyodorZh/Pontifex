@@ -216,11 +216,6 @@ namespace Pontifex.Converters
         /// segment is therefore a delivery-managed packet.</returns>
         public static bool IsDmPacket(UnionDataList frame)
         {
-            if (frame is null)
-            {
-                return false;
-            }
-
             return frame.PeekFirstType() == UnionDataType.Bool;
         }
 
@@ -307,11 +302,6 @@ namespace Pontifex.Converters
             kind = default;
             version = 0;
             name = string.Empty;
-
-            if (frame is null)
-            {
-                return false;
-            }
 
             IReadOnlyArray<UnionData> elements = frame.Elements;
 
@@ -434,11 +424,6 @@ namespace Pontifex.Converters
         private static UnionDataList BuildControlPrefix(ICollectablePool pool,
             RRConverterControlKind kind)
         {
-            if (pool is null)
-            {
-                throw new ArgumentNullException(nameof(pool));
-            }
-
             UnionDataList frame = pool.Acquire<UnionDataList>();
             frame.PutLast(new UnionData(Version));
             frame.PutLast(new UnionData(new MultiRefByteArray(Encoding.UTF8.GetBytes(Name))));
@@ -448,11 +433,6 @@ namespace Pontifex.Converters
 
         private static bool HasControlPrefix(UnionDataList frame, int elementCount)
         {
-            if (frame is null)
-            {
-                return false;
-            }
-
             IReadOnlyArray<UnionData> elements = frame.Elements;
 
             if (elements.Count != elementCount)

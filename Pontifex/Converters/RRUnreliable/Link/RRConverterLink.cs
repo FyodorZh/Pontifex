@@ -76,21 +76,6 @@ namespace Pontifex.Converters
         public RRConverterLink(IMemoryRental memory, ILogger logger, int dmMessageMaxByteSize,
             Action<UnionDataList> onUserFrame)
         {
-            if (memory is null)
-            {
-                throw new ArgumentNullException(nameof(memory));
-            }
-
-            if (logger is null)
-            {
-                throw new ArgumentNullException(nameof(logger));
-            }
-
-            if (onUserFrame is null)
-            {
-                throw new ArgumentNullException(nameof(onUserFrame));
-            }
-
             _memory = memory;
             _logger = logger;
             _onUserFrame = onUserFrame;
@@ -155,11 +140,6 @@ namespace Pontifex.Converters
         /// failure, also with the caller keeping ownership.</returns>
         public SendResult Enqueue(UnionDataList frame)
         {
-            if (frame is null)
-            {
-                return SendResult.InvalidMessage;
-            }
-
             lock (_sendLock)
             {
                 if (_cleared || _failed)
@@ -184,11 +164,6 @@ namespace Pontifex.Converters
         /// on every path.</param>
         public void ProcessIncoming(UnionDataList dmPacket)
         {
-            if (dmPacket is null)
-            {
-                return;
-            }
-
             if (_cleared)
             {
                 dmPacket.Release();
@@ -214,12 +189,6 @@ namespace Pontifex.Converters
         {
             if (_failed || _cleared)
             {
-                return RRConverterLinkStatus.Failed;
-            }
-
-            if (dmPackets is null)
-            {
-                _failed = true;
                 return RRConverterLinkStatus.Failed;
             }
 

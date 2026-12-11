@@ -220,11 +220,6 @@ namespace Pontifex.Converters
             : base(inner.Name, inner.ResponseTtl, loggerOverride ?? inner.Log,
                 memoryOverride ?? inner.Memory, timerFactory)
         {
-            if (inner is null)
-            {
-                throw new ArgumentNullException(nameof(inner));
-            }
-
             _inner = inner;
             _timeProvider = timeProvider ?? UtcNowDateTimeProvider.Instance;
             _deferTerminal = deferTerminal ?? (work => ThreadPool.QueueUserWorkItem(_ => work()));
@@ -352,11 +347,6 @@ namespace Pontifex.Converters
         /// <inheritdoc/>
         protected override SendResult SendFrame(IEndPoint destination, UnionDataList frame)
         {
-            if (frame is null)
-            {
-                return SendResult.InvalidMessage;
-            }
-
             if (_stopping || Volatile.Read(ref _disposed) != 0)
             {
                 frame.Release();
