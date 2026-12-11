@@ -16,7 +16,8 @@ namespace Pontifex.Converters
     public class ConvertersGraph : IConvertersGraph
     {
         public static readonly IConvertersGraph Default = new ConvertersGraph(
-            new RawUnreliableToRawReliableConverter());
+            new RawUnreliableToRawReliableConverter(),
+            new RRUnreliableToRRReliableConverter());
         
         public static readonly IConvertersGraph Empty = new ConvertersGraph();
 

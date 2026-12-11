@@ -327,9 +327,14 @@ Ensures messages are delivered to the upper layer in `DeliveryId` order.
 - `_hasError: bool` — set on Clear() or if TryPop detects an ID gap
 
 **Algorithm:**
-- `Push(id, parcel)`: First call sets `_id = id`. Subsequent calls accept if `id ≥ _id` (enqueues). Rejects if `id < _id`.
+- `Push(id, parcel)`: Accepts if `id ≥ _id` (enqueues). Rejects if `id < _id`.
 - `TryPop()`: If `_parcels.TopKey == _id`, dequeue and advance `_id = _id.Next`. If `TopKey < _id`, set `_hasError = true` and fire `OnError`.
 - `Clear(destructor)`: Empties the queue (calling destructor per item), sets `_hasError = true`.
+
+**Expected first id:** the constructor takes the expected first delivery id and assigns it to
+`_id`; the first push never overwrites it. A missing id is buffered and blocks later ids exactly
+like any other gap, so a lost first frame leaves a gap and its retransmission fills it instead of
+redefining the sequence. An id older than the expected base is rejected.
 
 **Error state**: Once `_hasError` is set, all `Push()` and `TryPop()` calls fail permanently. The sorter must be replaced.
 
@@ -338,6 +343,9 @@ Ensures messages are delivered to the upper layer in `DeliveryId` order.
 Optional wrapper around `IDeliveryManagerUserSide` that reorders incoming messages by `DeliveryId`.
 
 - Wraps the inner DM's `Received` event through a `DeliverySorter<UnionDataList>`
+- Passes `DeliveryId.Zero.Next` (`1`) as the sorter's expected first id, so the DM's first
+  delivery id `1` is the expected base; a wrapper over a manager with any other origin would hold
+  every received id forever
 - Exposes its own `Received` (in-order) and `FailedToSort` events
 - Forwards ownership of each delivered parcel to its own `Received` subscriber; releases the
   parcel only when no subscriber is attached
