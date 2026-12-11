@@ -25,7 +25,7 @@ public sealed class RawReliableEndpointClientTransportTests
         var transport = new TestRawReliableEndpointClientTransport();
 
         Assert.That(transport, Is.InstanceOf<IRawReliableClient>());
-        Assert.That(transport, Is.InstanceOf<IRawReliableClientTransport<IRawReliableClientHandler>>());
+        Assert.That(transport, Is.InstanceOf<IRawReliableClientTransport>());
         Assert.That(transport, Is.InstanceOf<IRawReliableTransport>());
         Assert.That(transport, Is.InstanceOf<IRawTransport>());
         Assert.That(transport, Is.InstanceOf<ITransport>());

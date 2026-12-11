@@ -114,7 +114,7 @@ public sealed class RawReliableServerTransportTests
     {
         var transport = Create();
 
-        Assert.That(transport, Is.InstanceOf<IRawReliableServerTransport<IRawReliableServerHandler>>());
+        Assert.That(transport, Is.InstanceOf<IRawReliableServerTransport>());
         Assert.That(transport, Is.InstanceOf<IRawReliableTransport>());
         Assert.That(transport, Is.InstanceOf<IRawTransport>());
         Assert.That(transport, Is.InstanceOf<ITransport>());

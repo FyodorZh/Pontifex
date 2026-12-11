@@ -76,8 +76,7 @@ namespace Pontifex.Raw.Reliable.Logger
             _core.GetControls(dst, predicate);
         }
 
-        bool IRawReliableClientTransport<IRawReliableClientHandler>.Init(
-            IRawReliableClientHandler handler)
+        bool IRawReliableClientTransport.Init(IRawReliableClientHandler handler)
         {
             _userHandler = handler;
             _core.Log.i("Init()");

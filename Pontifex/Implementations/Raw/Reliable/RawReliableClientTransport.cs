@@ -26,7 +26,7 @@ namespace Pontifex.Raw.Reliable
     /// notifying the handler, even if that attempt already attached an endpoint.</description></item>
     /// </list>
     /// </remarks>
-    public abstract class RawReliableClientTransport<TClientHandler> : RawReliableTransport, IRawReliableClientTransport<TClientHandler>
+    public abstract class RawReliableClientTransport<TClientHandler> : RawReliableTransport, IRawReliableClientTransport
         where TClientHandler : class, IRawReliableClientHandler
     {
         private enum State
@@ -119,9 +119,9 @@ namespace Pontifex.Raw.Reliable
         /// a handler callback.</description></item>
         /// </list>
         /// </remarks>
-        public bool Init(TClientHandler handler)
+        public bool Init(IRawReliableClientHandler handler)
         {
-            if (handler == null!)
+            if (handler is not TClientHandler typedHandler)
             {
                 throw new ArgumentNullException(nameof(handler));
             }
@@ -133,7 +133,7 @@ namespace Pontifex.Raw.Reliable
                     return false;
                 }
 
-                var processedHandler = SetupHandler(handler);
+                var processedHandler = SetupHandler(typedHandler);
                 if (processedHandler == null)
                 {
                     Fail("Init", "Transport is not set up");
