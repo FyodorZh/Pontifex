@@ -23,6 +23,7 @@
     </ItemGroup>
 
     <ItemGroup>
+      <ProjectReference Include="..\..\Pontifex.EndToEndScenarios\Pontifex.EndToEndScenarios.csproj" />
       <ProjectReference Include="..\..\Pontifex\Pontifex.csproj" />
       <ProjectReference Include="..\..\Transports\Pontifex.Transport.Direct\Pontifex.Transport.Direct.csproj" />
     </ItemGroup>

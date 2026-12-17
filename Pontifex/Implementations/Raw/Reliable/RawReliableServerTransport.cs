@@ -30,7 +30,7 @@ namespace Pontifex.Raw.Reliable
     /// </list>
     /// </remarks>
     public abstract class RawReliableServerTransport<TServerHandler>
-        : RawReliableTransport, IRawReliableServerTransport<TServerHandler>
+        : RawReliableTransport, IRawReliableServerTransport
         where TServerHandler : class, IRawReliableServerHandler
     {
         private readonly object _sessionsLock = new();

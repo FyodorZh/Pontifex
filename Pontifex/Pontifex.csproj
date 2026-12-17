@@ -72,9 +72,10 @@
 
     <ItemGroup>
       <PackageReference Include="Actuarius.Memory" Version="0.1.9-dev.0" />
+      <PackageReference Include="Microsoft.Bcl.TimeProvider" Version="8.0.0" />
       <PackageReference Include="Operarius" Version="0.2.4-dev.0" />
       <PackageReference Include="Scriba" Version="0.2.4-dev.0" />
-      <PackageReference Include="System.Text.Json" Version="11.0.0" />
+      <PackageReference Include="System.Text.Json" Version="11.0.1" />
     </ItemGroup>
 
     <ItemGroup>
