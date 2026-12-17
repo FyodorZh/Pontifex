@@ -1,6 +1,10 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Actuarius.Memory;
+using Pontifex.StopReasons;
+using Pontifex.Utils;
+using Scriba;
 
 namespace Pontifex.EndToEndScenarios.Harness;
 
@@ -11,94 +15,64 @@ namespace Pontifex.EndToEndScenarios.Harness;
 /// </summary>
 public sealed class FakeScenario : IScenario
 {
-    private int _startServerCalls;
+    private int _initializeServerCalls;
+    private int _createStopReasonCalls;
     private int _runWorkerCalls;
 
-    public Func<ITransportMaterialization, Task<IScenarioServer>>? OnStartServer { get; set; }
+    public TransportType TransportType { get; set; } = TransportType.RawReliable;
 
-    public Func<IScenarioServer, ScenarioWorkerContext, Task>? OnRunWorker { get; set; }
+    public StopReason StopReason { get; set; } = new UserIntention("test", "fake server stop");
 
-    public int StartServerCalls => Volatile.Read(ref _startServerCalls);
+    public Func<ITransport, IMemoryRental, ILogger, Task>? OnInitializeServer { get; set; }
+
+    public Func<ITransportSource, IScenarioClock, IMemoryRental, ILogger, CancellationToken, int, Task>? OnRunWorker { get; set; }
+
+    public int InitializeServerCalls => Volatile.Read(ref _initializeServerCalls);
+
+    public int CreateStopReasonCalls => Volatile.Read(ref _createStopReasonCalls);
 
     public int RunWorkerCalls => Volatile.Read(ref _runWorkerCalls);
 
-    public Task<IScenarioServer> StartServerAsync(ITransportMaterialization materialization)
+    public Task InitializeServerAsync(
+        ITransport server,
+        IMemoryRental memory,
+        ILogger logger)
     {
-        Interlocked.Increment(ref _startServerCalls);
-        if (OnStartServer is not null)
+        Interlocked.Increment(ref _initializeServerCalls);
+        if (OnInitializeServer is not null)
         {
-            return OnStartServer(materialization);
+            return OnInitializeServer(server, memory, logger);
         }
 
-        return Task.FromResult<IScenarioServer>(new FakeScenarioServer());
+        return Task.CompletedTask;
     }
 
-    public Task RunWorkerAsync(IScenarioServer server, ScenarioWorkerContext context)
+    public StopReason CreateServerStopReason()
+    {
+        Interlocked.Increment(ref _createStopReasonCalls);
+        return StopReason;
+    }
+
+    public Task RunWorkerAsync(
+        ITransportSource source,
+        IScenarioClock clock,
+        IMemoryRental memory,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        int workerId)
     {
         Interlocked.Increment(ref _runWorkerCalls);
         if (OnRunWorker is not null)
         {
-            return OnRunWorker(server, context);
-        }
-
-        return DefaultRunWorkerAsync(context);
-    }
-
-    private static Task DefaultRunWorkerAsync(ScenarioWorkerContext context)
-    {
-        return Task.CompletedTask;
-    }
-}
-
-public sealed class FakeScenarioServer : IScenarioServer
-{
-    private readonly TaskCompletionSource<bool> _disposed =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public Func<TimeProvider, TimeSpan, CancellationToken, Task>? OnDrain { get; set; }
-
-    public Func<TimeProvider, long, Task>? OnDispose { get; set; }
-
-    public int DrainCalls { get; private set; }
-
-    public int DisposeCalls { get; private set; }
-
-    public TimeSpan? LastDrainTimeout { get; private set; }
-
-    public long? LastDisposeDeadline { get; private set; }
-
-    public Task Disposed => _disposed.Task;
-
-    public Task DrainActiveCallbacksAsync(
-        TimeProvider clock,
-        TimeSpan timeout,
-        CancellationToken cancellationToken = default)
-    {
-        DrainCalls++;
-        LastDrainTimeout = timeout;
-        if (OnDrain is not null)
-        {
-            return OnDrain(clock, timeout, cancellationToken);
+            return OnRunWorker(
+                source,
+                clock,
+                memory,
+                logger,
+                cancellationToken,
+                workerId);
         }
 
         return Task.CompletedTask;
-    }
-
-    public Task DisposeAsync(
-        TimeProvider clock,
-        long deadlineTimestamp)
-    {
-        DisposeCalls++;
-        LastDisposeDeadline = deadlineTimestamp;
-        try
-        {
-            return OnDispose is not null
-                ? OnDispose(clock, deadlineTimestamp)
-                : Task.CompletedTask;
-        }
-        finally
-        {
-            _disposed.TrySetResult(true);
-        }
     }
 }

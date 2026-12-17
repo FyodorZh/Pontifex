@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using Actuarius.Memory;
 using Pontifex.Utils;
 
@@ -9,23 +8,13 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
     /// Exact-size Ping payload codec. Size always means the serialized
     /// <see cref="UnionDataList.GetDataSize"/> value, and the array element uses the
     /// fixed layout: little-endian sequence in bytes 0..3, then a deterministic
-    /// pattern for every following byte.
+    /// pattern for every following byte. Payload byte buffers are rented from the
+    /// shared recyclable pool and released with the owning <see cref="UnionDataList"/>.
     /// </summary>
     public static class PingPayload
     {
         private const int MinimumPayloadSize = 10;
         private const int SequenceByteCount = 4;
-        private const int MaximumLengthIterations = 64;
-
-        public static int PayloadSize(UnionDataList message)
-        {
-            if (message is null)
-            {
-                throw new ArgumentNullException(nameof(message));
-            }
-
-            return message.GetDataSize();
-        }
 
         public static UnionDataList Create(IMemoryRental memory, int payloadSize, int sequence)
         {
@@ -34,29 +23,31 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                 throw new ArgumentNullException(nameof(memory));
             }
 
-            if (payloadSize < MinimumPayloadSize)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(payloadSize),
-                    "The payload size must be at least 10 bytes.");
-            }
-
             int arrayLength = ResolveArrayLength(payloadSize);
+            IMultiRefByteArray? buffer = memory.SharedByteArraysPool.Acquire(arrayLength);
             UnionDataList? message = null;
             try
             {
-                var bytes = new byte[arrayLength];
-                bytes[0] = unchecked((byte)sequence);
-                bytes[1] = unchecked((byte)(sequence >> 8));
-                bytes[2] = unchecked((byte)(sequence >> 16));
-                bytes[3] = unchecked((byte)(sequence >> 24));
-                for (int i = SequenceByteCount; i < bytes.Length; i++)
+                if (buffer.Count != arrayLength)
                 {
-                    bytes[i] = unchecked((byte)(sequence + i * 31));
+                    throw new InvalidOperationException(
+                        $"The acquired payload buffer is {buffer.Count} bytes, not {arrayLength}.");
+                }
+
+                byte[] bytes = buffer.Array;
+                int offset = buffer.Offset;
+                bytes[offset] = unchecked((byte)sequence);
+                bytes[offset + 1] = unchecked((byte)(sequence >> 8));
+                bytes[offset + 2] = unchecked((byte)(sequence >> 16));
+                bytes[offset + 3] = unchecked((byte)(sequence >> 24));
+                for (int i = SequenceByteCount; i < arrayLength; i++)
+                {
+                    bytes[offset + i] = unchecked((byte)(sequence + i * 31));
                 }
 
                 message = memory.CollectablePool.Acquire<UnionDataList>();
-                message.PutLast(new UnionData(new MultiRefByteArray(bytes)));
+                message.PutLast(new UnionData((IMultiRefReadOnlyByteArray)buffer));
+                buffer = null;
 
                 if (message.GetDataSize() != payloadSize)
                 {
@@ -73,74 +64,42 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                     message.Release();
                 }
 
+                if (buffer is not null)
+                {
+                    buffer.Release();
+                }
+
                 throw;
             }
         }
 
-        public static void CloneForEcho(
-            UnionDataList source,
-            IMemoryRental memory,
-            out UnionDataList clone)
+        public static void ValidateContent(UnionDataList message, int expectedSize)
         {
-            if (source is null)
-            {
-                throw new ArgumentNullException(nameof(source));
-            }
+            ValidateCore(message, expectedSize, out int _);
+        }
 
-            if (memory is null)
-            {
-                throw new ArgumentNullException(nameof(memory));
-            }
-
-            UnionDataList result = memory.CollectablePool.Acquire<UnionDataList>();
-            try
-            {
-                int size = source.GetDataSize();
-                if (size < MinimumPayloadSize)
-                {
-                    throw new InvalidOperationException("The source payload is too small to clone.");
-                }
-
-                if (source.Elements.Count != 1
-                    || source.Elements[0].Type != UnionDataType.Array
-                    || source.Elements[0].Bytes is null)
-                {
-                    throw new InvalidOperationException("The source payload must contain one array element.");
-                }
-
-                int expectedArrayLength = ResolveArrayLength(size);
-                IMultiRefReadOnlyByteArray sourceBytes = source.Elements[0].Bytes!;
-                if (sourceBytes.Count != expectedArrayLength)
-                {
-                    throw new InvalidOperationException("The source payload array has an unexpected length.");
-                }
-
-                var copy = new byte[expectedArrayLength];
-                for (int i = 0; i < copy.Length; i++)
-                {
-                    copy[i] = sourceBytes[i];
-                }
-
-                result.PutLast(new UnionData(new MultiRefByteArray(copy)));
-                if (result.GetDataSize() != size)
-                {
-                    throw new InvalidOperationException("The cloned payload changed its serialized size.");
-                }
-
-                clone = result;
-            }
-            catch
-            {
-                if (result.IsAlive)
-                {
-                    result.Release();
-                }
-
-                throw;
-            }
+        public static void ValidateContent(
+            UnionDataList message,
+            int expectedSize,
+            out int sequence)
+        {
+            ValidateCore(message, expectedSize, out sequence);
         }
 
         public static void Validate(UnionDataList message, int expectedSize, int expectedSequence)
+        {
+            ValidateCore(message, expectedSize, out int sequence);
+            if (sequence != expectedSequence)
+            {
+                throw new InvalidOperationException(
+                    $"The payload sequence is {sequence}, not {expectedSequence}.");
+            }
+        }
+
+        private static void ValidateCore(
+            UnionDataList message,
+            int expectedSize,
+            out int sequence)
         {
             if (message is null)
             {
@@ -160,38 +119,29 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                     $"The payload is {message.GetDataSize()} bytes, not {expectedSize}.");
             }
 
-            if (message.Elements.Count != 1)
+            if (message.Elements.Count != 1
+                || message.Elements[0].Type != UnionDataType.Array
+                || message.Elements[0].Bytes is null)
             {
                 throw new InvalidOperationException("The payload must contain exactly one array element.");
             }
 
-            UnionData element = message.Elements[0];
-            if (element.Type != UnionDataType.Array || element.Bytes is null)
-            {
-                throw new InvalidOperationException("The payload element must be an array.");
-            }
-
+            IMultiRefReadOnlyByteArray bytes = message.Elements[0].Bytes!;
             int expectedArrayLength = ResolveArrayLength(expectedSize);
-            IMultiRefReadOnlyByteArray bytes = element.Bytes;
             if (bytes.Count != expectedArrayLength)
             {
                 throw new InvalidOperationException(
                     $"The payload array is {bytes.Count} bytes, not {expectedArrayLength}.");
             }
 
-            int sequence = bytes[0]
+            sequence = bytes[0]
                 | (bytes[1] << 8)
                 | (bytes[2] << 16)
                 | (bytes[3] << 24);
-            if (sequence != expectedSequence)
-            {
-                throw new InvalidOperationException(
-                    $"The payload sequence is {sequence}, not {expectedSequence}.");
-            }
 
             for (int i = SequenceByteCount; i < bytes.Count; i++)
             {
-                byte expected = unchecked((byte)(expectedSequence + i * 31));
+                byte expected = unchecked((byte)(sequence + i * 31));
                 if (bytes[i] != expected)
                 {
                     throw new InvalidOperationException(
@@ -202,29 +152,25 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 
         private static int ResolveArrayLength(int payloadSize)
         {
-            int overhead = payloadSize - 2;
-            int arrayLength = overhead;
-            var seen = new HashSet<int>();
-            for (int iteration = 0; iteration < MaximumLengthIterations; iteration++)
+            if (payloadSize < MinimumPayloadSize)
             {
-                if (!seen.Add(arrayLength))
-                {
-                    throw new ArgumentOutOfRangeException(
-                        nameof(payloadSize),
-                        $"The payload size {payloadSize} has no fixed-point array length.");
-                }
+                throw new ArgumentOutOfRangeException(
+                    nameof(payloadSize),
+                    "The payload size must be at least 10 bytes.");
+            }
 
+            int arrayLength = payloadSize - 2;
+            for (int iteration = 0; iteration < 8; iteration++)
+            {
                 int next = payloadSize - 2 - VarIntSize(arrayLength);
                 if (next == arrayLength)
                 {
-                    if (arrayLength < SequenceByteCount)
-                    {
-                        throw new ArgumentOutOfRangeException(
-                            nameof(payloadSize),
-                            "The payload is too small for the sequence prefix.");
-                    }
-
                     return arrayLength;
+                }
+
+                if (next <= SequenceByteCount)
+                {
+                    break;
                 }
 
                 arrayLength = next;

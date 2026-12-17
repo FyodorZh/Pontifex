@@ -19,7 +19,7 @@ public sealed class PingPayloadTests
         UnionDataList payload = PingPayload.Create(MemoryRental.Shared, TenBytePayload, 0);
         try
         {
-            Assert.That(PingPayload.PayloadSize(payload), Is.EqualTo(TenBytePayload));
+            Assert.That(payload.GetDataSize(), Is.EqualTo(TenBytePayload));
             Assert.DoesNotThrow(() => PingPayload.Validate(payload, TenBytePayload, 0));
         }
         finally
@@ -34,7 +34,7 @@ public sealed class PingPayloadTests
         UnionDataList payload = PingPayload.Create(MemoryRental.Shared, OneMebibytePayload, 17);
         try
         {
-            Assert.That(PingPayload.PayloadSize(payload), Is.EqualTo(OneMebibytePayload));
+            Assert.That(payload.GetDataSize(), Is.EqualTo(OneMebibytePayload));
             Assert.DoesNotThrow(
                 () => PingPayload.Validate(payload, OneMebibytePayload, 17));
         }
@@ -158,47 +158,6 @@ public sealed class PingPayloadTests
         }
     }
 
-    [Test]
-    public void Clone_for_echo_is_an_independent_exact_size_copy()
-    {
-        UnionDataList source = PingPayload.Create(
-            MemoryRental.Shared,
-            TenBytePayload,
-            0x01020304);
-        UnionDataList clone;
-        try
-        {
-            PingPayload.CloneForEcho(source, MemoryRental.Shared, out clone);
-        }
-        catch
-        {
-            source.Release();
-            throw;
-        }
-
-        try
-        {
-            Assert.That(PingPayload.PayloadSize(clone), Is.EqualTo(TenBytePayload));
-
-            var cloneBytes = (MultiRefByteArray)clone.Elements[0].Bytes!;
-            cloneBytes[5] ^= 0xFF;
-
-            Assert.Multiple(() =>
-            {
-                Assert.DoesNotThrow(
-                    () => PingPayload.Validate(source, TenBytePayload, 0x01020304));
-                Assert.That(
-                    () => PingPayload.Validate(clone, TenBytePayload, 0x01020304),
-                    Throws.InvalidOperationException);
-            });
-        }
-        finally
-        {
-            clone.Release();
-            source.Release();
-        }
-    }
-
     [TestCase(0)]
     [TestCase(1)]
     [TestCase(9)]
@@ -257,26 +216,6 @@ public sealed class PingPayloadTests
             Assert.That(pool.Acquired, Is.EqualTo(1));
             Assert.That(pool.Released, Is.EqualTo(1));
         });
-    }
-
-    [Test]
-    public void Clone_for_echo_rejects_a_source_without_exactly_one_array()
-    {
-        var source = new UnionDataList();
-        source.PutLast(new UnionData(1));
-        source.PutLast(new UnionData(2));
-        try
-        {
-            Assert.Throws<InvalidOperationException>(
-                () => PingPayload.CloneForEcho(
-                    source,
-                    MemoryRental.Shared,
-                    out _));
-        }
-        finally
-        {
-            source.Release();
-        }
     }
 
     private static int ReadZigZag(byte[] data, ref int index)

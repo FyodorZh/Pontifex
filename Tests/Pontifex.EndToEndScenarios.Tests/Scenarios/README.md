@@ -4,8 +4,9 @@
 
 The two reliable transport contracts need the same vertical slice proof: one shared echo
 server, one client per worker, an exact-size validated Ping/Pong exchange,
-inter-operation delay handling, a single non-graceful cancellation path, terminal
-callback draining, and exact buffer ownership. Keeping the scenarios and their tests in
+server-side request validation, bounded in-flight Ping windows, a single
+non-graceful cancellation path, terminal callback waiting, and exact buffer
+ownership. Keeping the scenarios and their tests in
 one suite makes the shared expectations visible, so a transport can only differ
 where its contract differs.
 
@@ -26,9 +27,13 @@ The tightly coupled Ping group, all in one namespace
 - `Pontifex.EndToEndScenarios/Scenarios/Ping/PingPayload.cs`
 - `Pontifex.EndToEndScenarios/Scenarios/Ping/PingScenarioSupport.cs`
 - `Pontifex.EndToEndScenarios/Engine/Abstractions/IScenario.cs`
-- `Pontifex.EndToEndScenarios/Engine/Abstractions/ScenarioWorkerContext.cs`
 - `Pontifex.EndToEndScenarios/Engine/ScenarioRunner.cs`
-- `Pontifex.EndToEndScenarios/Engine/Utils/TimeProvider_Ext.cs`
+- `Pontifex.EndToEndScenarios/Engine/ScenarioServer.cs`
+- `Pontifex/Utils/ScenarioClock/` (`IScenarioClock`, `Deadline`, `ManualTimeProvider`).
+  The production `ScenarioClock` adapter and `ManualTimeProvider` are test
+  infrastructure: their contracts are covered only in `Tests/Pontifex.Tests`
+  (`ScenarioClockTests` and the `ManualTimeProvider` suite), and this suite must not
+  restate them.
 - `Tests/Pontifex.EndToEndScenarios.Tests/TestSupport/TestClock.cs`
 - `Pontifex/Abstractions/Transports/Raw/Reliable/IRawReliableTransport.cs`
 - `Pontifex/Abstractions/Transports/RR/Reliable/Client/IRRReliableClientTransport.cs`
@@ -47,36 +52,24 @@ Layer naming convention: one root layer only, named after its directory.
 ```text
 Pontifex.EndToEndScenarios/                production library under test
   Pontifex.EndToEndScenarios.csproj
-  Engine/                                  engine code
+  Engine/
     ScenarioRunner.cs
-    TransportMaterialization.cs
+    ScenarioServer.cs
     TransportSource/
       TransportSource.cs
-      StaticTransportSource.cs
-      DynamicTransportSource.cs
-    Abstractions/                          public contracts and DTOs
+    Abstractions/
       IScenario.cs
-      IScenarioServer.cs
       ITransportSource.cs
-      ITransportMaterialization.cs
-      ScenarioWorkerContext.cs
       ScenarioRunException.cs
-      TransportFormulaContracts.cs
-      RecordedLogMessage.cs
-    Utils/                                 supporting helpers
-      ScenarioCleanup.cs
-      ServerHandlerTracker.cs
-      TimeProvider_Ext.cs
-      RecordingLogger.cs
-      RawReliableTrackingServerHandlerFactory.cs
+    Utils/
+      Logger/
+        ErrorRecordingConsumer.cs
   Scenarios/                               scenario implementations
     Ping/
       PingPayload.cs
       PingScenarioSupport.cs
       PingClientExchangeState.cs
       PingEchoResponder.cs
-      PingRawScenarioServer.cs
-      CallbackTracker.cs
       RawReliable/
         PingRawReliableScenario.cs
       RRReliable/
@@ -84,9 +77,7 @@ Pontifex.EndToEndScenarios/                production library under test
 Tests/Pontifex.EndToEndScenarios.Tests/    this test project
   Pontifex.EndToEndScenarios.Tests.csproj
   TestSupport/
-    ManualTimeProvider.cs                  shared manual clock
     TestClock.cs                           shared timer-aware clock
-    RecordingLoggerAssertions.cs           NUnit assertions over RecordingLogger
   Scenarios/                               this suite
     README.md
     Coverage.md
@@ -116,11 +107,12 @@ All scenario types share the single namespace
 ## Harness layout
 
 `Harness/` contains the hand-written transport doubles used by the scenario
-fixtures: one client, server, session, endpoint, and materialization per transport
+fixtures: one client, server, session, endpoint, and transport source per transport
 contract, plus the tracking `IMemoryRental` used by the ownership tests. The
-shared clocks (`ManualTimeProvider`, `TestClock`) live at the test-project root in
-`TestSupport/` and are reused by every suite; sibling suites do not copy or
-reference this suite's harness.
+shared clock (`TestClock`) lives at the test-project root in `TestSupport/`,
+derives from the production `Pontifex/Utils/ScenarioClock/ManualTimeProvider.cs`,
+and is reused by every suite; sibling suites do not copy or reference this
+suite's harness.
 
 There are no harness self-tests, so the `EndToEnd.PingScenario.Harness` category
 is declared but not used.
@@ -154,10 +146,10 @@ dotnet test Tests/Pontifex.EndToEndScenarios.Tests/Pontifex.EndToEndScenarios.Te
 
 Add suite test files under `Scenarios/Tests/`. Keep every fixture marked
 with `[Category("EndToEnd.PingScenario")]` and the transport category when the
-fixture belongs to one transport. Use the shared `TestClock` and
-`ManualTimeProvider` from `TestSupport/` and the local harness; do not use real
-sleeps, wall-clock assertions, or concrete transports. New scenario logic belongs
-under `Scenarios/Ping/`, not in this suite. Update `Coverage.md` and `required-tests.txt` in
+fixture belongs to one transport. Use the shared `TestClock` from `TestSupport/`
+when a test needs a clock and the local harness; do not use real sleeps,
+wall-clock assertions, or concrete transports. New scenario logic belongs under
+`Scenarios/Ping/`, not in this suite. Update `Coverage.md` and `required-tests.txt` in
 the same change.
 
 One fixture per transport contract keeps duplicate test names legal and keeps a
@@ -169,9 +161,8 @@ independent.
 
 - Concrete transport formulas, Direct/Net bindings, and protocol wrappers.
 - `Pontifex.Api`.
-- Runner-owned lifecycle, abandonment, and cleanup precedence proofs (owned by
+- Runner-owned lifecycle, cancellation, and cleanup formulation proofs (owned by
   the `ScenarioEngine` suite).
-- Raw tracking server handler factory tests (owned by the `ScenarioEngine` suite).
 - Performance benchmarking and throughput thresholds.
 
 ## Rules

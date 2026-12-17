@@ -4,7 +4,7 @@ namespace Pontifex.Raw.Reliable
     /// Marker interface for a reliable (e.g. TCP) raw server transport.
     /// Reliable transport guarantees in-order, lossless message delivery.
     /// </summary>
-    public interface IRawReliableServer : IRawReliableTransport
+    public interface IRawReliableServer : IRawReliableServerTransport
     {
         /// <summary>
         /// Initializes the server transport with the given handler factory.

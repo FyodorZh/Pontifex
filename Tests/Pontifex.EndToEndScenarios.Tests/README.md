@@ -14,9 +14,7 @@ consume this project for the shared test support.
 Tests/Pontifex.EndToEndScenarios.Tests/
   Pontifex.EndToEndScenarios.Tests.csproj
   TestSupport/                          shared test doubles
-    ManualTimeProvider.cs               manual clock
     TestClock.cs                        timer-registration-aware manual clock
-    RecordingLoggerAssertions.cs        NUnit assertions over RecordingLogger
   ScenarioEngine/                       engine self-tests (Test Suit)
   Scenarios/                            Ping scenarios and codec (Test Suit)
 ```
@@ -29,7 +27,7 @@ Rules are in [`Tests/RULES.md`](../RULES.md).
 
 | Suite | Root category | Directory | Subject |
 |---|---|---|---|
-| Scenario Engine | `EndToEnd.ScenarioEngine` | `ScenarioEngine/` | Runner, contracts, sources, support helpers, tracking factories |
+| Scenario Engine | `EndToEnd.ScenarioEngine` | `ScenarioEngine/` | Runner, server lifecycle, contracts, sources, and error log consumer |
 | PingScenario | `EndToEnd.PingScenario` | `Scenarios/` | Two reliable transport `PingScenario` types and `PingPayload` |
 
 The production code under test lives in `Pontifex.EndToEndScenarios/Engine/` and
@@ -40,11 +38,13 @@ proves.
 
 `TestSupport/` holds the project-wide doubles:
 
-- `ManualTimeProvider` — deterministic clock with synchronous one-shot timers.
-- `TestClock` — the same clock plus a `WaitForTimerAsync` seam so a test can
-  advance time only after the subject has registered its delay timer.
-- `RecordingLoggerAssertions.AssertNoErrors` — the NUnit assertion that the
-  production `RecordingLogger` deliberately does not carry.
+- `TestClock` — derives from the production `Pontifex.Utils.ManualTimeProvider`
+  and adds a `WaitForTimerAsync` seam so a test can advance time only after the
+  subject has registered its delay timer; it exposes `IScenarioClock` through the
+  production `ScenarioClock`.
+- The deterministic clock itself is the production
+  `Pontifex/Utils/ScenarioClock/ManualTimeProvider.cs`; its contract is covered by
+  the `ManualTimeProvider` suite in `Tests/Pontifex.Tests`, not here.
 
 Sibling suites share these types; they never share a suite's `Harness/`.
 
@@ -80,9 +80,9 @@ A new suite is a new top-level directory with `README.md`, `Coverage.md`,
 `required-tests.txt`, and `Tests/`, following `Tests/RULES.md`. Add its root
 category to the list above and to the suite README.
 
-Tests go under the owning suite's `Tests/` directory. Use `ManualTimeProvider` or
-`TestClock` and the suite's own harness; do not use real sleeps, wall-clock
-assertions, or concrete transports. Update `Coverage.md` and
+Tests go under the owning suite's `Tests/` directory. Use `TestClock` (over the
+production `ManualTimeProvider`) and the suite's own harness; do not use real
+sleeps, wall-clock assertions, or concrete transports. Update `Coverage.md` and
 `required-tests.txt` in the same change.
 
 ## Out of scope

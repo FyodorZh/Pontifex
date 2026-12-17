@@ -12,16 +12,8 @@ case selection and consume this library.
 ## Target framework
 
 The library targets `netstandard2.1` with C# 9 like the other production
-libraries. Two compatibility measures make that possible:
-
-- `System.TimeProvider` and `System.Threading.ITimer` come from the
-  `Microsoft.Bcl.TimeProvider` package; on .NET 8 and later the package resolves
-  to the framework types, so consumers see no difference.
-- `TimeProvider_Ext.InvokeBoundedAsync`, `WaitBoundedAsync`, and
-  `WaitForCompletionAsync` implement the bounded waits on `ITimer` instead of the
-  .NET 8 `Task.WaitAsync` provider overloads. Wait completions use
-  `TaskCompletionSource<bool>` because the non-generic `TaskCompletionSource` is
-  a .NET 5 API.
+libraries. The time seam is `Pontifex.Utils.IScenarioClock` from the `Pontifex`
+library, which wraps `System.TimeProvider`.
 
 The project uses no `record` and no `init` accessor, and it deliberately does not
 polyfill `System.Runtime.CompilerServices.IsExternalInit`. Adding a positional
@@ -35,34 +27,22 @@ Pontifex.EndToEndScenarios/
   Pontifex.EndToEndScenarios.csproj
   Engine/                               execution engine
     ScenarioRunner.cs                   run orchestration
-    TransportMaterialization.cs         per-run materialized transport construction
-    TransportSource/                    transport sources
-      TransportSource.cs                abstract source base and materialization pipeline
-      StaticTransportSource.cs          fixed-formula source
-      DynamicTransportSource.cs         per-materialization provider source
+    ScenarioServer.cs                   runner-owned shared server lifecycle
+    TransportSource/
+      TransportSource.cs                fixed-formula transport source and builder
     Abstractions/                        public contracts and data-transfer types
       IScenario.cs                       scenario contract
-      IScenarioServer.cs                 server lifecycle contract
-      ITransportSource.cs                source contract
-      ITransportMaterialization.cs       per-run materialization contract
-      ScenarioWorkerContext.cs                worker context
+      ITransportSource.cs                source and transport builder contract
       ScenarioRunException.cs            run failure contract
-      TransportFormulaContracts.cs       formula pair, result, and provider
-      RecordedLogMessage.cs              recorded log entry
     Utils/                               supporting helpers
-      TimeProvider_Ext.cs                clock extensions: deadline math and bounded waits
-      RecordingLogger.cs                 thread-safe error/fatal recording
-      ScenarioCleanup.cs                 cleanup budget and partial-startup stop
-      ServerHandlerTracker.cs            handler quiescence counting
-      RawReliableTrackingServerHandlerFactory.cs
+      Logger/
+        ErrorRecordingConsumer.cs        first-error Scriba log consumer
   Scenarios/                            scenario implementations
     Ping/
       PingPayload.cs                    exact-size payload codec
       PingScenarioSupport.cs            shared worker timing, signals, and run loop
       PingClientExchangeState.cs        shared raw Ping exchange state
       PingEchoResponder.cs              shared raw echo responder
-      PingRawScenarioServer.cs          shared raw server disposal wrapper
-      CallbackTracker.cs                shared request-callback admission and draining
       RawReliable/
         PingRawReliableScenario.cs
       RRReliable/
@@ -73,49 +53,20 @@ Everything under `Scenarios/Ping/` lives in the single namespace
 `Pontifex.EndToEndScenarios.Scenarios.Ping`. The engine code lives in
 `Pontifex.EndToEndScenarios`.
 
-## Shared Ping core
-
-The two Ping scenarios keep only transport-specific lifecycle code. The
-following rules are shared and MUST NOT be reimplemented per transport:
-
-- `PingScenarioSupport.cs` owns the single worker loop, cancellation-aware
-  callback wait, inter-operation delay, and best-effort shutdown. There is no
-  graceful progress or deadline state machine.
-- `PingClientExchangeState.cs` owns raw client sequence preparation, Pong
-  validation, and received-buffer release.
-- `PingEchoResponder.cs` owns raw echo cloning, size checks, sends, and
-  buffer release.
-- `CallbackTracker.cs` owns request-callback admission, exit, snapshots, and
-  bounded draining for the RR transports.
-- `PingRawScenarioServer.cs` owns raw server disposal after handler quiescence.
-- `ServerHandlerTracker.cs` owns creating/created/stopped handler counting used by
-  both tracking server handler factories.
-
-Transport-specific error text is still composed by each scenario so failure
-messages name the transport under test.
-
-## Scenario naming convention
-
-- scenario: `{ScenarioName}{TransportTypeName}Scenario`, for example
-  `PingRawReliableScenario`. A scenario instance is immutable configuration plus
-  behavior; the test project owns the configuration set and constructs the
-  instance directly.
-
 ## Run model
 
 A run has exactly one shared server and `Concurrency` concurrent workers.
 
-- The runner creates one fresh transport materialization and invokes the single
-  provided scenario instance for the shared server and every worker with ids
+- The runner uses the supplied transport source for the shared server and every
+  worker and invokes the single provided scenario instance with worker ids
   `0..Concurrency-1`. Implementations must therefore be stateless across a run
   and tolerate concurrent `RunWorkerAsync` calls.
 - `ScenarioRunner.RunAsync` takes the worker concurrency directly; a value below
-  one is rejected before any materialization. Run length belongs to
-  the scenario: each implementation exposes its own duration option, for example
+  one is rejected before any transport build. Run length belongs to the scenario:
+  each implementation exposes its own duration option, for example
   `PingRawReliableScenario.Duration`. A null duration executes one minimal
   operation per worker; a positive duration must be between 1 second and 24 hours
   inclusive, and zero, negative, and larger values are rejected by the scenario.
-  A scenario's `Delay` is an inter-operation delay, never a run length.
 - A positive scenario duration is measured on the worker clock once the
   scenario's operation loop starts. The scenario stops itself at its own
   deadline; the runner does not schedule a stop timer.
@@ -123,51 +74,76 @@ A run has exactly one shared server and `Concurrency` concurrent workers.
   cancellation or when a worker faults. Cancellation is non-graceful: workers
   stop their own transport as soon as possible and do not have to complete a
   pending exchange.
-- Worker scenarios receive one cancellation token and the run's clock. The
-  scenario uses a fixed internal cleanup timeout for best-effort transport stop
-  waits. The runner owns bounded startup, server disposal, and materialization
-  disposal; it has no worker watchdog.
-- A server whose quiescence is proven by terminal-handler tracking may complete
-  live draining immediately, provided its disposal waits for all tracked
-  handlers.
+- Worker scenarios receive one cancellation token and the run's
+  `IScenarioClock`. The clock is only a scenario timing seam; the runner has no
+  timeout or hang detection.
+- The run owns the memory rental and the logger.
+  `ScenarioRunner.RunAsync` accepts the memory optionally, falls back to
+  `MemoryRental.Shared`, and creates a Scriba `Logger` backed by an
+  `ErrorRecordingConsumer` for the run. The resolved memory and logger are
+  supplied to `IScenario.InitializeServerAsync`, to every worker's
+  `RunWorkerAsync` call, and therefore to every `BuildServer`/`BuildClient` call.
+  The source owns neither, so all transports of one run compile against the
+  same memory and the same log sink.
+- Scenario server methods are low-level producers. A scenario validates the
+  server transport type, creates the handler or handler factory, and calls the
+  transport's `Init` method. The runner builds the transport, starts it, stops
+  partial startup on failure, and owns stop and stopped-callback tracking.
+- After the workers finish, the runner stops the shared server and waits for its
+  stopped callback. A failure from cleanup is attached as the inner exception
+  when the run already failed for another reason.
+- `ErrorRecordingConsumer` keeps only the first `ERROR` or `FATAL` log message.
+  If the run has no other failure and any error was logged, the run fails with
+  that first error.
+
+## Ping scenarios
+
+Both Ping scenarios validate `PayloadSize`, `Duration`,
+`MaxPingsInProgress`, and `Timeout`:
+
+- the in-flight window is `MaxPingsInProgress + 1` (default `1`, two in flight);
+- a null `Duration` sends the whole window once and waits for the Pongs;
+- a positive `Duration` sends the window and sends a replacement Ping for every
+  confirmed Pong until the deadline, with no inter-operation delay;
+- `Timeout` bounds connection establishment, each Ping exchange, and the
+  terminal callback wait after stop (default 10 seconds);
+- payload buffers are rented from the shared recyclable byte-array pool, and the
+  server echoes a received payload by transferring that buffer back without
+  cloning it;
+- the shared server validates every received Ping payload before echoing; an
+  invalid payload is logged and rejected (Raw disconnects the endpoint, RR
+  rejects the request).
 
 ## Public contracts
 
 Consumers implement or use these public types:
 
-- `IScenario` in `Engine/Abstractions/IScenario.cs` and `IScenarioServer` in
-  `Engine/Abstractions/IScenarioServer.cs`.
-- `ScenarioWorkerContext` and `ScenarioRunException` in `Engine/Abstractions/`.
+- `IScenario` and `ScenarioRunException` in `Engine/Abstractions/`;
+  `ScenarioServer` in `Engine/`.
 - `ITransportSource` in `Engine/Abstractions/ITransportSource.cs`;
-  `ITransportMaterialization` in `Engine/Abstractions/ITransportMaterialization.cs`;
-  `TransportFormulaPair`, `TransportFormulaResult`, and `TransportFormulaProvider`
-  in `Engine/Abstractions/TransportFormulaContracts.cs`; the abstract
-  `TransportSource` base and its `StaticTransportSource` and
-  `DynamicTransportSource` subclasses in `Engine/TransportSource/`.
-- `ScenarioRunner`, `RecordingLogger`, `TimeProvider_Ext`, and the tracking
-  handler factories.
+  `TransportSource` in `Engine/TransportSource/`.
+- `ScenarioRunner` and `ErrorRecordingConsumer`.
+- `Pontifex.Utils.IScenarioClock`, `Pontifex.Utils.Deadline`, and
+  `Pontifex.Utils.ScenarioClock` from the `Pontifex` library as the run's time
+  seam.
 - The Ping scenario group in `Pontifex.EndToEndScenarios.Scenarios.Ping`:
   `Ping<TransportTypeName>Scenario` per transport, plus `PingPayload`.
 
-`ScenarioRunException` is the single post-validation non-cancellation failure
-shape. It exposes `PrimaryException`, an optional `InnerException` carrying a
-cleanup or logger failure, and the materialized `Formulas` when available.
-Pre-run argument validation throws `ArgumentException`.
-
-`RecordingLogger` is a thread-safe `ILoggerExt` implementation that records
-error and fatal messages. Assertion helpers over it belong to test projects, not
-to this library.
+`ITransportSource` exposes the transport type, the server and client formulas,
+and the two build operations. `BuildServer` and `BuildClient` take the run's `IMemoryRental`
+and `ILogger`; the source owns neither.
 
 ## Consumer responsibilities
 
 - Build an `ITransportSource` for the transport under test, using
-  `StaticTransportSource` for fixed formulas or `DynamicTransportSource` for
-  per-materialization formulas. Each `Build` call returns a fresh
-  materialization and provider context.
+  `TransportSource` for a fixed formula pair. Every build compiles a fresh
+  transport from the factory.
 - Construct the scenario instance with its own configuration, including its run
-  duration, and pass the case concurrency to `ScenarioRunner.RunAsync`.
+  duration, and pass the case concurrency to `ScenarioRunner.RunAsync`. Pass a
+  shared `IMemoryRental` when the case needs to inspect memory accounting; omit
+  it to use `MemoryRental.Shared`.
 - Run `ScenarioRunner.RunAsync`, then perform any same-name cleanup probe through
-  the public transport API using the returned or precomputed formula pair.
+  the public transport API using the formulas exposed by the source.
 - Declare the case matrix, execution settings, and NUnit categories in the
   implementation test project. Do not add transport formulas or categories here.
 

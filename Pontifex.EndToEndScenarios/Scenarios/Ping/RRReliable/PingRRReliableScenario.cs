@@ -1,164 +1,206 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Actuarius.Memory;
 using Pontifex.RR;
 using Pontifex.RR.Reliable;
 using Pontifex.StopReasons;
 using Pontifex.Utils;
+using Scriba;
 
 namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 {
     /// <summary>
-    /// RRReliable Ping: one shared request/response echo server and one request/response
-    /// client per worker. Every worker performs an exact-size Ping/Pong exchange,
-    /// validates the single echoed response, requires a normal completion, and treats
-    /// request-terminal and transport-terminal callbacks as part of its lifecycle.
-    /// <see cref="PingRRReliableScenario.Delay"/> is an inter-operation delay only;
+    /// RRReliable Ping: one shared request/response echo server and one
+    /// request/response client per worker. Every worker performs an exact-size
+    /// Ping/Pong exchange, validates the single echoed response, requires a normal
+    /// completion, and treats request-terminal and transport-terminal callbacks as
+    /// part of its lifecycle.
     /// <see cref="PingRRReliableScenario.Duration"/> controls the run length.
-    /// <see cref="MaxRequestsPerSession"/> caps the completed requests of one client
-    /// transport before the worker recycles it.
     /// </summary>
     public sealed class PingRRReliableScenario : IScenario
     {
         public PingRRReliableScenario(
-            TimeSpan delay,
             int payloadSize,
-            int maxRequestsPerSession,
-            TimeSpan? duration = null)
+            TimeSpan? duration = null,
+            int maxPingsInProgress = 1,
+            TimeSpan? timeout = null)
         {
-            PingParameters.ValidateDelay(delay, nameof(delay));
             PingParameters.ValidatePayloadSize(payloadSize, nameof(payloadSize));
             PingParameters.ValidateDuration(duration, nameof(duration));
+            PingParameters.ValidateMaxPingsInProgress(maxPingsInProgress, nameof(maxPingsInProgress));
+            TimeSpan resolvedTimeout = timeout ?? PingParameters.DefaultTimeout;
+            PingParameters.ValidateTimeout(resolvedTimeout, nameof(timeout));
 
-            if (maxRequestsPerSession <= 0)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(maxRequestsPerSession),
-                    "The completed-request limit must be positive.");
-            }
-
-            Delay = delay;
             PayloadSize = payloadSize;
-            MaxRequestsPerSession = maxRequestsPerSession;
             Duration = duration;
+            MaxPingsInProgress = maxPingsInProgress;
+            Timeout = resolvedTimeout;
         }
-
-        public TimeSpan Delay { get; }
 
         public int PayloadSize { get; }
 
-        public int MaxRequestsPerSession { get; }
-
         public TimeSpan? Duration { get; }
 
-        public Task<IScenarioServer> StartServerAsync(ITransportMaterialization materialization)
+        /// <summary>
+        /// Maximum number of unconfirmed Pings allowed in addition to the first one:
+        /// the in-flight window is this value plus one. Zero keeps the sequential
+        /// behavior (one Ping in flight); the default one allows two in flight. A null
+        /// duration always sends the whole window once.
+        /// </summary>
+        public int MaxPingsInProgress { get; }
+
+        /// <summary>
+        /// Maximum wait for each Ping exchange.
+        /// </summary>
+        public TimeSpan Timeout { get; }
+
+        public TransportType TransportType => TransportType.RRReliable;
+
+        public Task InitializeServerAsync(
+            ITransport server,
+            IMemoryRental memory,
+            ILogger logger)
         {
-            ITransport built = materialization.BuildServer();
-            if (built is not IRRReliableServerTransport server)
+            if (server is not IRRReliableServerTransport rrServer)
             {
                 throw new InvalidOperationException(
                     $"The RRReliable Ping server must build {nameof(IRRReliableServerTransport)}.");
             }
 
-            var handler = new EchoServerHandler(materialization.Memory, materialization.Logger);
-            if (!server.Init(handler))
+            var handler = new EchoServerHandler(logger, PayloadSize);
+            if (!rrServer.Init(handler))
             {
-                StopPartialServer(server);
                 throw new InvalidOperationException("The RRReliable server did not accept its handler.");
             }
 
-            var stopped = new TaskCompletionSource<StopReason>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!server.Start(reason => stopped.TrySetResult(reason)))
-            {
-                StopPartialServer(server);
-                throw new InvalidOperationException("The RRReliable server did not start.");
-            }
-
-            return Task.FromResult<IScenarioServer>(new PingServer(server, handler, stopped));
+            return Task.CompletedTask;
         }
 
-        public async Task RunWorkerAsync(IScenarioServer server, ScenarioWorkerContext context)
+        public StopReason CreateServerStopReason()
         {
-            ITransport built = context.Materialization.BuildClient();
+            return new UserIntention("end-to-end", "rr-reliable ping server stopped");
+        }
+
+        public async Task RunWorkerAsync(
+            ITransportSource source,
+            IScenarioClock clock,
+            IMemoryRental memory,
+            ILogger logger,
+            CancellationToken cancellationToken,
+            int workerId)
+        {
+            if (source is null)
+            {
+                throw new ArgumentNullException(nameof(source));
+            }
+
+            ITransport built = source.BuildClient(memory, logger);
             if (built is not IRRReliableClientTransport client)
             {
                 throw new InvalidOperationException(
                     $"The RRReliable Ping worker must build {nameof(IRRReliableClientTransport)}.");
             }
 
-            var session = new ClientSession(client);
+            var session = new ClientSession(client, PayloadSize);
             StartClient(session);
             try
             {
-                await RunClientSessionAsync(session, context).ConfigureAwait(false);
+                await PingWorker.RunAsync(
+                        clock,
+                        cancellationToken,
+                        Duration,
+                        MaxPingsInProgress,
+                        (sequence, exchangeToken) => ExchangeAsync(
+                            session,
+                            memory,
+                            clock,
+                            exchangeToken,
+                            sequence))
+                    .ConfigureAwait(false);
+                session.ThrowIfFailed();
+                if (!cancellationToken.IsCancellationRequested
+                    && session.Stopped.Task.IsCompleted)
+                {
+                    throw new InvalidOperationException(
+                        "The RRReliable client stopped unexpectedly.");
+                }
             }
             catch
             {
-                await TryStopAndAwaitAsync(session, context).ConfigureAwait(false);
+                await TryStopAndAwaitAsync(session, clock, Timeout).ConfigureAwait(false);
                 throw;
             }
 
-            await StopAndAwaitTerminalCallbacksAsync(session, context).ConfigureAwait(false);
-        }
-
-        private async Task RunClientSessionAsync(
-            ClientSession session,
-            ScenarioWorkerContext context)
-        {
-            await PingWorker.RunAsync(
-                    context,
-                    Duration,
-                    Delay,
-                    sequence => ExchangeAsync(session, context, sequence),
-                    () => StopAndAwaitTerminalCallbacksAsync(session, context))
+            await StopAndAwaitTerminalCallbacksAsync(session, clock, Timeout)
                 .ConfigureAwait(false);
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                session.ThrowIfFailed();
+            }
         }
 
-        private async Task<PingStep> ExchangeAsync(
+        private Task<PingStep> ExchangeAsync(
             ClientSession session,
-            ScenarioWorkerContext context,
+            IMemoryRental memory,
+            IScenarioClock clock,
+            CancellationToken cancellationToken,
             int sequence)
         {
-            if (session.CompletedInSession >= MaxRequestsPerSession)
+            try
             {
-                await StopAndAwaitTerminalCallbacksAsync(session, context).ConfigureAwait(false);
-                session.Pending = null;
-                session.Started = false;
-                session.CompletedInSession = 0;
-                StartRecycledClient(session, context);
+                session.ThrowIfFailed();
+            }
+            catch (Exception exception)
+            {
+                return PingWorker.FaultedStepTask(exception);
             }
 
-            UnionDataList payload = PingPayload.Create(
-                context.Materialization.Memory,
-                PayloadSize,
-                sequence);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return PingWorker.CanceledStepTask;
+            }
+
+            UnionDataList payload;
+            try
+            {
+                payload = PingPayload.Create(
+                    memory,
+                    PayloadSize,
+                    sequence);
+            }
+            catch (Exception exception)
+            {
+                return PingWorker.FaultedStepTask(exception);
+            }
+
             if (payload.GetDataSize() > session.Client.MessageMaxByteSize)
             {
                 payload.Release();
-                throw new InvalidOperationException(
+                return PingWorker.FaultedStepTask(new InvalidOperationException(
                     $"The {PayloadSize}-byte Ping exceeds the transport limit " +
-                    $"{session.Client.MessageMaxByteSize}.");
+                    $"{session.Client.MessageMaxByteSize}."));
             }
 
-            var handler = new PingRequestHandler(PayloadSize, sequence);
-            session.Pending = handler;
+            PingRequestHandler handler = session.RentHandler(sequence);
             SendResult result;
             try
             {
                 result = session.Client.Request(payload, handler);
             }
-            catch
+            catch (Exception exception)
             {
                 // A throwing call does not consume the payload and creates no
                 // request-terminal callback.
-                session.Pending = null;
+                session.RemovePending(handler);
                 if (payload.IsAlive)
                 {
                     payload.Release();
                 }
 
-                throw;
+                return PingWorker.FaultedStepTask(exception);
             }
 
             if (result == SendResult.InvalidMessage && payload.IsAlive)
@@ -170,70 +212,131 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             if (result != SendResult.Ok)
             {
                 // A rejected call creates no request-terminal callback.
-                session.Pending = null;
-                throw new InvalidOperationException(
-                    $"The RRReliable Ping request returned {result}.");
+                session.RemovePending(handler);
+                return PingWorker.FaultedStepTask(new InvalidOperationException(
+                    $"The RRReliable Ping request returned {result}."));
             }
 
-            RequestWait wait = await WaitForRequestAsync(
-                    handler,
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return PingWorker.CanceledStepTask;
+            }
+
+            if (handler.Completion.IsCompleted)
+            {
+                RequestOutcome outcome = handler.Completion.Result;
+                session.RemovePending(handler);
+                if (outcome.Failure is not null)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return PingWorker.CanceledStepTask;
+                    }
+
+                    return PingWorker.FaultedStepTask(new InvalidOperationException(
+                        "The RRReliable Pong failed validation.",
+                        outcome.Failure));
+                }
+
+                Exception? outcomeFailure = GetOutcomeFailure(outcome);
+                if (outcomeFailure is not null)
+                {
+                    return PingWorker.FaultedStepTask(outcomeFailure);
+                }
+
+                return PingWorker.ValidatedStepTask;
+            }
+
+            return ExchangeCoreAsync(session, handler, clock, cancellationToken, sequence);
+        }
+
+        private async Task<PingStep> ExchangeCoreAsync(
+            ClientSession session,
+            PingRequestHandler handler,
+            IScenarioClock clock,
+            CancellationToken cancellationToken,
+            int sequence)
+        {
+            PingSignal wait = await PingWorker.WaitForSignalAsync(
+                    clock,
+                    Timeout,
+                    handler.Completion,
                     session.Stopped.Task,
-                    context)
+                    cancellationToken)
                 .ConfigureAwait(false);
-            if (wait == RequestWait.Canceled)
+            if (wait == PingSignal.Canceled)
             {
                 return PingStep.Canceled;
             }
 
-            if (wait == RequestWait.Stopped)
+            if (wait == PingSignal.Timeout)
+            {
+                throw new InvalidOperationException(
+                    $"The RRReliable Pong was not received within {Timeout}.");
+            }
+
+            if (wait == PingSignal.Stopped)
             {
                 throw new InvalidOperationException(
                     "The RRReliable client stopped before delivering the Pong.");
             }
 
-            RequestOutcome outcome = await handler.Completion.ConfigureAwait(false);
+            RequestOutcome outcome = handler.Completion.Result;
+            session.RemovePending(handler);
             if (outcome.Failure is not null)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return PingStep.Canceled;
+                }
+
                 throw new InvalidOperationException(
                     "The RRReliable Pong failed validation.",
                     outcome.Failure);
             }
 
+            Exception? outcomeFailure = GetOutcomeFailure(outcome);
+            if (outcomeFailure is not null)
+            {
+                throw outcomeFailure;
+            }
+
+            return PingStep.Validated;
+        }
+
+        private static Exception? GetOutcomeFailure(RequestOutcome outcome)
+        {
             switch (outcome.CompletionType)
             {
                 case RRReliableCompletionType.Normal:
                     if (outcome.ResponseCount != 1)
                     {
-                        throw new InvalidOperationException(
+                        return new InvalidOperationException(
                             "The RRReliable request completed normally without exactly " +
                             $"one response ({outcome.ResponseCount}).");
                     }
 
-                    break;
+                    return null;
 
                 case RRReliableCompletionType.Canceled:
-                    throw new InvalidOperationException(
+                    return new InvalidOperationException(
                         "The RRReliable request was canceled.");
 
                 case RRReliableCompletionType.Rejected:
-                    throw new InvalidOperationException(
+                    return new InvalidOperationException(
                         "The RRReliable request was rejected.");
 
                 case RRReliableCompletionType.Failed:
-                    throw new InvalidOperationException(
+                    return new InvalidOperationException(
                         "The RRReliable request failed.");
 
                 default:
-                    throw new InvalidOperationException(
+                    return new InvalidOperationException(
                         $"Unknown RRReliable completion type {outcome.CompletionType}.");
             }
-
-            session.Pending = null;
-            session.CompletedInSession++;
-            return PingStep.Validated;
         }
 
-        private void StartClient(ClientSession session)
+        private static void StartClient(ClientSession session)
         {
             var stopped = new TaskCompletionSource<StopReason>(TaskCreationOptions.RunContinuationsAsynchronously);
             session.Stopped = stopped;
@@ -244,83 +347,41 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             }
         }
 
-        private void StartRecycledClient(ClientSession session, ScenarioWorkerContext context)
-        {
-            ITransport recycled = context.Materialization.BuildClient();
-            if (recycled is not IRRReliableClientTransport nextClient)
-            {
-                recycled.Stop(new UserIntention("end-to-end", "partial startup cleanup"));
-                throw new InvalidOperationException(
-                    "The RRReliable Ping worker must build " +
-                    $"{nameof(IRRReliableClientTransport)}.");
-            }
-
-            session.Client = nextClient;
-            StartClient(session);
-        }
-
-        private static async Task<RequestWait> WaitForRequestAsync(
-            PingRequestHandler handler,
-            Task stopped,
-            ScenarioWorkerContext context)
-        {
-            if (context.CancellationToken.IsCancellationRequested)
-            {
-                return RequestWait.Canceled;
-            }
-
-            var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using CancellationTokenRegistration registration =
-                context.CancellationToken.Register(() => canceled.TrySetResult(true));
-
-            Task completed = await Task.WhenAny(
-                handler.Completion,
-                stopped,
-                canceled.Task).ConfigureAwait(false);
-
-            if (ReferenceEquals(completed, handler.Completion))
-            {
-                return RequestWait.Completed;
-            }
-
-            if (ReferenceEquals(completed, stopped))
-            {
-                return RequestWait.Stopped;
-            }
-
-            return RequestWait.Canceled;
-        }
-
-        private async Task StopAndAwaitTerminalCallbacksAsync(
+        private static async Task StopAndAwaitTerminalCallbacksAsync(
             ClientSession session,
-            ScenarioWorkerContext context)
+            IScenarioClock clock,
+            TimeSpan timeout)
         {
             session.Client.Stop(new UserIntention("end-to-end", "rr-reliable ping complete"));
-            await AwaitTerminalCallbacksAsync(
-                    session.Stopped,
-                    session.Pending,
-                    context.Clock,
-                    ScenarioCleanup.Deadline(context.Clock))
-                .ConfigureAwait(false);
+            Task[] pending = session.PendingCompletions();
+            var tasks = new List<Task>(pending.Length + 1)
+            {
+                session.Stopped.Task,
+            };
+            tasks.AddRange(pending);
+            Task terminal = Task.WhenAll(tasks);
+            if (!await PingWorker.WaitForCompletionAsync(clock, timeout, terminal)
+                    .ConfigureAwait(false))
+            {
+                throw new InvalidOperationException(
+                    $"The RRReliable client did not complete terminal callbacks within {timeout}.");
+            }
         }
 
-        private async Task TryStopAndAwaitAsync(
+        private static async Task TryStopAndAwaitAsync(
             ClientSession session,
-            ScenarioWorkerContext context)
+            IScenarioClock clock,
+            TimeSpan timeout)
         {
             try
             {
-                await StopAndAwaitTerminalCallbacksAsync(session, context).ConfigureAwait(false);
+                await StopAndAwaitTerminalCallbacksAsync(session, clock, timeout)
+                    .ConfigureAwait(false);
             }
             catch
             {
-                // Bounded abandonment preserves the original failure.
+                // Best-effort cleanup preserves the original failure.
             }
-        }
-
-        private static void StopPartialServer(IRRReliableServerTransport server)
-        {
-            server.Stop(new UserIntention("end-to-end", "partial startup cleanup"));
         }
 
         private static void StopPartialClient(IRRReliableClientTransport client)
@@ -328,47 +389,85 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             client.Stop(new UserIntention("end-to-end", "partial startup cleanup"));
         }
 
-        private static Task AwaitTerminalCallbacksAsync(
-            TaskCompletionSource<StopReason> stopped,
-            PingRequestHandler? pending,
-            TimeProvider clock,
-            long deadlineTimestamp)
-        {
-            Task completion = pending is null
-                ? stopped.Task
-                : Task.WhenAll(stopped.Task, pending.Completion);
-            return clock.WaitBoundedAsync(completion,
-                deadlineTimestamp,
-                CancellationToken.None);
-        }
-
         private sealed class ClientSession
         {
-            public ClientSession(IRRReliableClientTransport client)
+            private readonly object _gate = new();
+            private readonly List<PingRequestHandler> _pending = new();
+            private readonly int _payloadSize;
+            private Exception? _failure;
+
+            public ClientSession(IRRReliableClientTransport client, int payloadSize)
             {
                 Client = client;
+                _payloadSize = payloadSize;
             }
 
-            public IRRReliableClientTransport Client { get; set; }
+            public IRRReliableClientTransport Client { get; }
 
             public TaskCompletionSource<StopReason> Stopped { get; set; } =
                 new TaskCompletionSource<StopReason>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            public PingRequestHandler? Pending { get; set; }
+            public void RecordFailure(Exception failure)
+            {
+                lock (_gate)
+                {
+                    if (_failure is null)
+                    {
+                        _failure = failure;
+                    }
+                }
+            }
 
-            public int CompletedInSession { get; set; }
+            public void ThrowIfFailed()
+            {
+                Exception? failure;
+                lock (_gate)
+                {
+                    failure = _failure;
+                }
 
-            public bool Started { get; set; }
+                if (failure is not null)
+                {
+                    throw new InvalidOperationException(
+                        "The RRReliable Pong protocol was violated.",
+                        failure);
+                }
+            }
+
+            public PingRequestHandler RentHandler(int sequence)
+            {
+                lock (_gate)
+                {
+                    var handler = new PingRequestHandler(this, _payloadSize, sequence);
+                    _pending.Add(handler);
+                    return handler;
+                }
+            }
+
+            public void RemovePending(PingRequestHandler handler)
+            {
+                lock (_gate)
+                {
+                    _pending.Remove(handler);
+                }
+            }
+
+            public Task[] PendingCompletions()
+            {
+                lock (_gate)
+                {
+                    var tasks = new Task[_pending.Count];
+                    for (int i = 0; i < _pending.Count; i++)
+                    {
+                        tasks[i] = _pending[i].Completion.GetValueTask().AsTask();
+                    }
+
+                    return tasks;
+                }
+            }
         }
 
-        private enum RequestWait
-        {
-            Completed,
-            Stopped,
-            Canceled,
-        }
-
-        private sealed class RequestOutcome
+        private readonly struct RequestOutcome
         {
             public RequestOutcome(
                 RRReliableCompletionType completionType,
@@ -387,35 +486,90 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             public Exception? Failure { get; }
         }
 
-        private sealed class PingRequestHandler : RRRequestHandler, IRRReliableRequestHandler
+        private sealed class PingRequestHandler
+            : RRRequestHandler, IRRReliableRequestHandler,
+              IReusableCompletionSource<RequestOutcome>, IValueTaskSource<RequestOutcome>
         {
             private readonly object _gate = new();
+            private readonly ClientSession _session;
             private readonly int _payloadSize;
-            private readonly int _sequence;
-            private readonly TaskCompletionSource<RequestOutcome> _completion =
-                new TaskCompletionSource<RequestOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private ManualResetValueTaskSourceCore<RequestOutcome> _completion;
+            private volatile bool _completed;
+            private int _sequence;
             private int _responseCount;
             private int _finishCount;
 
-            public PingRequestHandler(int payloadSize, int sequence)
+            public PingRequestHandler(
+                ClientSession session,
+                int payloadSize,
+                int sequence)
             {
+                _session = session;
                 _payloadSize = payloadSize;
                 _sequence = sequence;
+                _completion = default;
+                _completion.RunContinuationsAsynchronously = true;
             }
 
-            public Task<RequestOutcome> Completion => _completion.Task;
+            public IReusableCompletionSource<RequestOutcome> Completion => this;
+
+            public bool IsCompleted => _completed;
+
+            public RequestOutcome Result { get; private set; }
+
+            public ValueTask<RequestOutcome> GetValueTask()
+            {
+                return new ValueTask<RequestOutcome>(this, _completion.Version);
+            }
+
+            public RequestOutcome GetResult(short token)
+            {
+                return _completion.GetResult(token);
+            }
+
+            public ValueTaskSourceStatus GetStatus(short token)
+            {
+                return _completion.GetStatus(token);
+            }
+
+            public void OnCompleted(
+                Action<object?> continuation,
+                object? state,
+                short token,
+                ValueTaskSourceOnCompletedFlags flags)
+            {
+                _completion.OnCompleted(continuation, state, token, flags);
+            }
+
+            private void SetOutcome(RequestOutcome outcome)
+            {
+                if (_completed)
+                {
+                    throw new InvalidOperationException(
+                        "The RRReliable request completion was already delivered.");
+                }
+
+                Result = outcome;
+                _completion.SetResult(outcome);
+                _completed = true;
+            }
 
             public void Response(UnionDataList response)
             {
                 Exception? failure = null;
-                int responseCount;
                 try
                 {
                     lock (_gate)
                     {
                         _responseCount++;
-                        responseCount = _responseCount;
-                        if (responseCount > 1)
+                        int responseCount = _responseCount;
+                        bool afterFinish = _finishCount > 0;
+                        if (afterFinish)
+                        {
+                            failure = new InvalidOperationException(
+                                "The RRReliable request delivered a response after Finish.");
+                        }
+                        else if (responseCount > 1)
                         {
                             failure = new InvalidOperationException(
                                 "The RRReliable request delivered more than one response.");
@@ -431,11 +585,19 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                                 failure = exception;
                             }
                         }
+
+                        if (failure is not null && !afterFinish && !_completed)
+                        {
+                            SetOutcome(new RequestOutcome(
+                                RRReliableCompletionType.Failed,
+                                responseCount,
+                                failure));
+                        }
                     }
                 }
                 finally
                 {
-                    if (response.IsAlive)
+                    if (response is not null && response.IsAlive)
                     {
                         response.Release();
                     }
@@ -443,164 +605,109 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 
                 if (failure is not null)
                 {
-                    _completion.TrySetResult(new RequestOutcome(
-                        RRReliableCompletionType.Failed,
-                        responseCount,
-                        failure));
+                    _session.RecordFailure(failure);
                 }
             }
 
             public void Finish(RRReliableCompletionType type)
             {
+                Exception? duplicate = null;
                 lock (_gate)
                 {
                     if (_finishCount++ != 0)
                     {
-                        return;
+                        duplicate = new InvalidOperationException(
+                            "The RRReliable request delivered more than one Finish.");
                     }
-
-                    _completion.TrySetResult(new RequestOutcome(type, _responseCount, null));
+                    else if (!_completed)
+                    {
+                        SetOutcome(new RequestOutcome(type, _responseCount, null));
+                    }
                 }
-            }
-        }
 
-        private sealed class PingServer : IScenarioServer
-        {
-            private readonly IRRReliableServerTransport _server;
-            private readonly EchoServerHandler _handler;
-            private readonly TaskCompletionSource<StopReason> _stopped;
-            private int _disposed;
-
-            public PingServer(
-                IRRReliableServerTransport server,
-                EchoServerHandler handler,
-                TaskCompletionSource<StopReason> stopped)
-            {
-                _server = server;
-                _handler = handler;
-                _stopped = stopped;
-            }
-
-            public async Task DrainActiveCallbacksAsync(
-                TimeProvider clock,
-                TimeSpan timeout,
-                CancellationToken cancellationToken = default)
-            {
-                long deadline = clock.AddDuration(
-                    clock.GetTimestamp(),
-                    timeout);
-                CallbackLease[] snapshot = _handler.Callbacks.Snapshot();
-                await _handler.Callbacks.WaitForSnapshotAsync(snapshot, clock, deadline, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            public async Task DisposeAsync(
-                TimeProvider clock,
-                long deadlineTimestamp)
-            {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                if (duplicate is not null)
                 {
-                    return;
+                    _session.RecordFailure(duplicate);
                 }
-
-                long entry = clock.GetTimestamp();
-                TimeSpan budget = clock.Elapsed(entry, deadlineTimestamp);
-                long localDeadline = clock.AddDuration(entry, budget);
-                CallbackLease[] snapshot = _handler.Callbacks.StopAdmissionAndSnapshot();
-
-                _server.Stop(new UserIntention(
-                    "end-to-end",
-                    "rr-reliable ping server stopped"));
-
-                await clock.WaitBoundedAsync(_stopped.Task,
-                    localDeadline).ConfigureAwait(false);
-                await _handler.Callbacks.WaitForSnapshotAsync(
-                    snapshot,
-                    clock,
-                    localDeadline,
-                    CancellationToken.None).ConfigureAwait(false);
             }
         }
 
         private sealed class EchoServerHandler : IRRReliableServerHandler
         {
-            private readonly IMemoryRental _memory;
-            private readonly RecordingLogger _logger;
+            private readonly ILogger _logger;
+            private readonly int _payloadSize;
 
-            public EchoServerHandler(IMemoryRental memory, RecordingLogger logger)
+            public EchoServerHandler(ILogger logger, int payloadSize)
             {
-                _memory = memory;
                 _logger = logger;
-                Callbacks = new CallbackTracker();
+                _payloadSize = payloadSize;
             }
-
-            public CallbackTracker Callbacks { get; }
 
             public void OnRequested(
                 IEndPoint client,
                 UnionDataList request,
                 IRRReliableResponse response)
             {
-                CallbackLease? lease = Callbacks.TryEnter();
-                if (lease is null)
-                {
-                    // Disposal stopped admission. The accepted-but-not-entered
-                    // callback is self-contained and is not awaited.
-                    if (request.IsAlive)
-                    {
-                        request.Release();
-                    }
-
-                    return;
-                }
-
+                bool requestTransferred = false;
                 try
                 {
-                    PingPayload.CloneForEcho(request, _memory, out UnionDataList clone);
-                    SendResult result;
                     try
                     {
-                        result = response.Response(clone);
+                        PingPayload.ValidateContent(request, _payloadSize);
                     }
-                    catch
+                    catch (Exception exception)
                     {
-                        // A throwing call keeps ownership with the caller. The echo
-                        // abandons silently because a teardown race is permitted.
-                        if (clone.IsAlive)
+                        _logger.e(
+                            "RRReliable server received an invalid Ping payload: {0}",
+                            exception.Message);
+                        try
                         {
-                            clone.Release();
+                            SendResult reject = response.Reject();
+                            if (reject != SendResult.Ok)
+                            {
+                                _logger.w("RRReliable echo reject returned {0}.", reject);
+                            }
+                        }
+                        catch
+                        {
+                            // Contract-permitted abandonment during teardown.
                         }
 
                         return;
                     }
 
-                    if (result == SendResult.InvalidMessage && clone.IsAlive)
+                    SendResult result;
+                    try
                     {
-                        // InvalidMessage keeps ownership with the caller.
-                        clone.Release();
+                        result = response.Response(request);
+                        requestTransferred = result != SendResult.InvalidMessage;
+                    }
+                    catch
+                    {
+                        // A throwing call keeps ownership with the caller. The echo
+                        // abandons silently because a teardown race is permitted.
+                        return;
                     }
 
                     if (result != SendResult.Ok)
                     {
                         // Contract-permitted abandonment after a client stop is normal.
-                        _logger.Inner.w("RRReliable echo send returned {0}.", result);
+                        _logger.w("RRReliable echo send returned {0}.", result);
                         return;
                     }
 
                     SendResult finish = response.Finish();
                     if (finish != SendResult.Ok)
                     {
-                        _logger.Inner.w("RRReliable echo finish returned {0}.", finish);
+                        _logger.w("RRReliable echo finish returned {0}.", finish);
                     }
                 }
                 finally
                 {
-                    if (request.IsAlive)
+                    if (!requestTransferred && request is not null && request.IsAlive)
                     {
                         request.Release();
                     }
-
-                    Callbacks.Exit(lease);
                 }
             }
         }

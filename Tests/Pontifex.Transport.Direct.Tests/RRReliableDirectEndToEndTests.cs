@@ -1,4 +1,3 @@
-using Actuarius.Memory;
 using Pontifex.EndToEndScenarios;
 using Pontifex.EndToEndScenarios.Scenarios.Ping;
 using Pontifex.Factory;
@@ -9,9 +8,9 @@ namespace Pontifex.Tests;
 
 /// <summary>
 /// Real RRReliable Direct transport through the production engine and the
-/// production Ping scenarios. Every run gets a fresh GUID formula pair, one shared
-/// request/response echo server, and ten worker clients that recycle after the
-/// case's configured completed-request limit.
+/// production Ping scenarios. Every scenario runs as its own NUnit test case and
+/// gets a fresh GUID formula pair, one shared request/response echo server, and ten
+/// worker clients that recycle after the case's configured completed-request limit.
 /// </summary>
 [TestFixture]
 [Category("Direct.EndToEnd")]
@@ -19,51 +18,36 @@ namespace Pontifex.Tests;
 public sealed class RRReliableDirectEndToEndTests
 {
     private const int ConcurrentClients = 10;
-    private const int MaxRequestsPerSession = 60_000;
     private static readonly TimeSpan RunDuration = TimeSpan.FromSeconds(10);
 
     private static readonly Lazy<ITransportFactory> SharedFactory = new(BuildFactory);
 
-    [Test]
-    public async Task All_normative_cases_run_with_ten_concurrent_clients()
+    [TestCaseSource(nameof(Scenarios))]
+    public async Task Scenario_completes_with_ten_concurrent_clients(IScenario scenario)
     {
-        foreach (IScenario scenario in Scenarios())
-        {
-            string formula = $"direct-rr-reliable(\"{Guid.NewGuid():N}\")";
-            var source = new StaticTransportSource(
-                TransportType.RRReliable,
-                SharedFactory.Value,
-                formula,
-                formula,
-                MemoryRental.Shared);
+        string formula = $"direct-rr-reliable(\"{Guid.NewGuid():N}\")";
+        var source = new TransportSource(
+            TransportType.RRReliable,
+            SharedFactory.Value,
+            formula,
+            formula);
 
-            await new ScenarioRunner().RunAsync(
-                source,
-                scenario,
-                ConcurrentClients);
-        }
+        await new ScenarioRunner().RunAsync(
+            source,
+            scenario,
+            ConcurrentClients);
     }
 
-    private static IReadOnlyList<IScenario> Scenarios()
+    private static IEnumerable<TestCaseData> Scenarios()
     {
-        return
-        [
-            new PingRRReliableScenario(
-                TimeSpan.FromSeconds(1),
+        yield return new TestCaseData(new PingRRReliableScenario(
                 10,
-                MaxRequestsPerSession,
-                RunDuration),
-            new PingRRReliableScenario(
-                TimeSpan.FromSeconds(0.01),
-                10,
-                MaxRequestsPerSession,
-                RunDuration),
-            new PingRRReliableScenario(
-                TimeSpan.FromSeconds(0.1),
+                RunDuration, 5))
+            .SetName("Ping_with_10_byte_payload_completes_with_ten_concurrent_clients");
+        yield return new TestCaseData(new PingRRReliableScenario(
                 1024 * 1024,
-                MaxRequestsPerSession,
-                RunDuration)
-        ];
+                RunDuration, 5))
+            .SetName("Ping_with_1MiB_payload_completes_with_ten_concurrent_clients");
     }
 
     private static ITransportFactory BuildFactory()

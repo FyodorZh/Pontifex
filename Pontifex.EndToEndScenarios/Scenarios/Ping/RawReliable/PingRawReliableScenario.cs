@@ -5,6 +5,7 @@ using Actuarius.Memory;
 using Pontifex.Raw.Reliable;
 using Pontifex.StopReasons;
 using Pontifex.Utils;
+using Scriba;
 
 namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 {
@@ -12,62 +13,86 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
     /// RawReliable Ping: one shared echo server and one reliable client per worker.
     /// Every worker performs an exact-size Ping/Pong exchange, validates the echoed
     /// content, and treats terminal handler callbacks as part of its lifecycle.
-    /// <see cref="PingRawReliableScenario.Delay"/> is an inter-operation delay only;
     /// <see cref="PingRawReliableScenario.Duration"/> controls the run length.
     /// </summary>
     public sealed class PingRawReliableScenario : IScenario
     {
-        public PingRawReliableScenario(TimeSpan delay, int payloadSize, TimeSpan? duration = null)
+        public PingRawReliableScenario(
+            int payloadSize,
+            TimeSpan? duration = null,
+            int maxPingsInProgress = 1,
+            TimeSpan? timeout = null)
         {
-            PingParameters.ValidateDelay(delay, nameof(delay));
             PingParameters.ValidatePayloadSize(payloadSize, nameof(payloadSize));
             PingParameters.ValidateDuration(duration, nameof(duration));
+            PingParameters.ValidateMaxPingsInProgress(maxPingsInProgress, nameof(maxPingsInProgress));
+            TimeSpan resolvedTimeout = timeout ?? PingParameters.DefaultTimeout;
+            PingParameters.ValidateTimeout(resolvedTimeout, nameof(timeout));
 
-            Delay = delay;
             PayloadSize = payloadSize;
             Duration = duration;
+            MaxPingsInProgress = maxPingsInProgress;
+            Timeout = resolvedTimeout;
         }
-
-        public TimeSpan Delay { get; }
 
         public int PayloadSize { get; }
 
         public TimeSpan? Duration { get; }
 
-        public Task<IScenarioServer> StartServerAsync(ITransportMaterialization materialization)
+        /// <summary>
+        /// Maximum number of unconfirmed Pings allowed in addition to the first one:
+        /// the in-flight window is this value plus one. Zero keeps the sequential
+        /// behavior (one Ping in flight); the default one allows two in flight. A null
+        /// duration always sends the whole window once.
+        /// </summary>
+        public int MaxPingsInProgress { get; }
+
+        /// <summary>
+        /// Maximum wait for connection establishment and for each Ping exchange.
+        /// </summary>
+        public TimeSpan Timeout { get; }
+
+        public TransportType TransportType => TransportType.RawReliable;
+
+        public Task InitializeServerAsync(
+            ITransport server,
+            IMemoryRental memory,
+            ILogger logger)
         {
-            ITransport built = materialization.BuildServer();
-            if (built is not IRawReliableServer server)
+            if (server is not IRawReliableServer rawServer)
             {
                 throw new InvalidOperationException(
                     $"The RawReliable Ping server must build {nameof(IRawReliableServer)}.");
             }
 
-            var tracking = new RawReliableTrackingServerHandlerFactory(
-                new EchoServerHandlerFactory(materialization.Memory, materialization.Logger));
-            if (!server.Init(tracking))
+            var factory = new EchoServerHandlerFactory(logger, PayloadSize);
+            if (!rawServer.Init(factory))
             {
-                StopPartialServer(server);
                 throw new InvalidOperationException("The RawReliable server did not accept its factory.");
             }
 
-            var stopped = new TaskCompletionSource<StopReason>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!server.Start(reason => stopped.TrySetResult(reason)))
-            {
-                StopPartialServer(server);
-                throw new InvalidOperationException("The RawReliable server did not start.");
-            }
-
-            return Task.FromResult<IScenarioServer>(new PingRawScenarioServer(
-                server,
-                stopped,
-                (clock, deadline) => tracking.WaitForAllStoppedAsync(clock, deadline),
-                new UserIntention("end-to-end", "raw-reliable ping server stopped")));
+            return Task.CompletedTask;
         }
 
-        public async Task RunWorkerAsync(IScenarioServer server, ScenarioWorkerContext context)
+        public StopReason CreateServerStopReason()
         {
-            ITransport built = context.Materialization.BuildClient();
+            return new UserIntention("end-to-end", "raw-reliable ping server stopped");
+        }
+
+        public async Task RunWorkerAsync(
+            ITransportSource source,
+            IScenarioClock clock,
+            IMemoryRental memory,
+            ILogger logger,
+            CancellationToken cancellationToken,
+            int workerId)
+        {
+            if (source is null)
+            {
+                throw new ArgumentNullException(nameof(source));
+            }
+
+            ITransport built = source.BuildClient(memory, logger);
             if (built is not IRawReliableClient client)
             {
                 throw new InvalidOperationException(
@@ -88,70 +113,114 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                 throw new InvalidOperationException("The RawReliable client did not start.");
             }
 
+            IRawReliableEndpoint endpoint;
             try
             {
-                await RunClientSessionAsync(client, handler, stopped, context).ConfigureAwait(false);
+                endpoint = await WaitForConnectionAsync(handler, clock, cancellationToken)
+                    .ConfigureAwait(false);
+
+                await PingWorker.RunAsync(
+                        clock,
+                        cancellationToken,
+                        Duration,
+                        MaxPingsInProgress,
+                        (sequence, exchangeToken) => ExchangeAsync(
+                            endpoint,
+                            handler,
+                            memory,
+                            clock,
+                            exchangeToken,
+                            sequence))
+                    .ConfigureAwait(false);
+                handler.ThrowIfFailed();
+                if (!cancellationToken.IsCancellationRequested
+                    && (handler.Stopped.Task.IsCompleted || stopped.Task.IsCompleted))
+                {
+                    throw new InvalidOperationException(
+                        "The RawReliable client stopped unexpectedly.");
+                }
             }
             catch
             {
-                await TryStopClientAsync(client, handler, stopped, context).ConfigureAwait(false);
+                await StopOnFailureAsync(client, handler, stopped, clock, Timeout)
+                    .ConfigureAwait(false);
                 throw;
             }
 
-            await StopClientAsync(client, handler, stopped, context).ConfigureAwait(false);
+            await DisconnectAndAwaitStopAsync(
+                    client,
+                    handler,
+                    stopped,
+                    endpoint,
+                    clock,
+                    Timeout)
+                .ConfigureAwait(false);
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                handler.ThrowIfFailed();
+            }
         }
 
-        private async Task RunClientSessionAsync(
-            IRawReliableClient client,
-            PingClientHandler handler,
-            TaskCompletionSource<StopReason> stopped,
-            ScenarioWorkerContext context)
-        {
-            IRawReliableEndpoint endpoint = await WaitForConnectionAsync(handler, context)
-                .ConfigureAwait(false);
-
-            await PingWorker.RunAsync(
-                    context,
-                    Duration,
-                    Delay,
-                    sequence => ExchangeAsync(endpoint, handler, context, sequence),
-                    () => DisconnectAndAwaitStopAsync(client, handler, stopped, endpoint, context))
-                .ConfigureAwait(false);
-        }
-
-        private async Task<PingStep> ExchangeAsync(
+        private Task<PingStep> ExchangeAsync(
             IRawReliableEndpoint endpoint,
             PingClientHandler handler,
-            ScenarioWorkerContext context,
+            IMemoryRental memory,
+            IScenarioClock clock,
+            CancellationToken cancellationToken,
             int sequence)
         {
-            UnionDataList payload = PingPayload.Create(
-                context.Materialization.Memory,
-                PayloadSize,
-                sequence);
+            try
+            {
+                handler.ThrowIfFailed();
+            }
+            catch (Exception exception)
+            {
+                return PingWorker.FaultedStepTask(exception);
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return PingWorker.CanceledStepTask;
+            }
+
+            UnionDataList payload;
+            try
+            {
+                payload = PingPayload.Create(
+                    memory,
+                    PayloadSize,
+                    sequence);
+            }
+            catch (Exception exception)
+            {
+                return PingWorker.FaultedStepTask(exception);
+            }
+
             if (payload.GetDataSize() > endpoint.MessageMaxByteSize)
             {
                 payload.Release();
-                throw new InvalidOperationException(
+                return PingWorker.FaultedStepTask(new InvalidOperationException(
                     $"The {PayloadSize}-byte Ping exceeds the endpoint limit " +
-                    $"{endpoint.MessageMaxByteSize}.");
+                    $"{endpoint.MessageMaxByteSize}."));
             }
 
-            handler.PrepareExchange(sequence);
+            PingRawExchangeSlot slot = handler.PrepareExchange(sequence);
             SendResult result;
             try
             {
                 result = endpoint.Send(payload);
             }
-            catch
+            catch (Exception exception)
             {
+                handler.CancelExchange(sequence);
                 // A throwing call keeps ownership with the caller.
                 if (payload.IsAlive)
                 {
                     payload.Release();
                 }
 
-                throw;
+                handler.ReleaseExchange(slot, false);
+                return PingWorker.FaultedStepTask(exception);
             }
 
             if (result == SendResult.InvalidMessage && payload.IsAlive)
@@ -162,29 +231,87 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 
             if (result != SendResult.Ok)
             {
-                throw new InvalidOperationException(
-                    $"The RawReliable Ping send returned {result}.");
+                handler.CancelExchange(sequence);
+                handler.ReleaseExchange(slot, false);
+                return PingWorker.FaultedStepTask(new InvalidOperationException(
+                    $"The RawReliable Ping send returned {result}."));
             }
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                handler.CancelExchange(sequence);
+                handler.ReleaseExchange(slot, false);
+                return PingWorker.CanceledStepTask;
+            }
+
+            if (slot.Completion.IsCompleted)
+            {
+                Exception? failure = slot.Completion.Result;
+                handler.ReleaseExchange(slot, true);
+                if (failure is not null)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return PingWorker.CanceledStepTask;
+                    }
+
+                    return PingWorker.FaultedStepTask(new InvalidOperationException(
+                        "The RawReliable Pong failed validation.",
+                        failure));
+                }
+
+                return PingWorker.ValidatedStepTask;
+            }
+
+            return ExchangeCoreAsync(handler, clock, slot, cancellationToken, sequence);
+        }
+
+        private async Task<PingStep> ExchangeCoreAsync(
+            PingClientHandler handler,
+            IScenarioClock clock,
+            PingRawExchangeSlot slot,
+            CancellationToken cancellationToken,
+            int sequence)
+        {
             PingSignal wait = await PingWorker.WaitForSignalAsync(
-                    handler.Exchange,
+                    clock,
+                    Timeout,
+                    slot.Completion,
                     handler.Stopped.Task,
-                    context.CancellationToken)
+                    cancellationToken)
                 .ConfigureAwait(false);
             if (wait == PingSignal.Canceled)
             {
+                handler.CancelExchange(sequence);
+                handler.ReleaseExchange(slot, false);
                 return PingStep.Canceled;
+            }
+
+            if (wait == PingSignal.Timeout)
+            {
+                handler.CancelExchange(sequence);
+                handler.ReleaseExchange(slot, false);
+                throw new InvalidOperationException(
+                    $"The RawReliable Pong was not received within {Timeout}.");
             }
 
             if (wait == PingSignal.Stopped)
             {
+                handler.CancelExchange(sequence);
+                handler.ReleaseExchange(slot, false);
                 throw new InvalidOperationException(
                     "The RawReliable client stopped before delivering the Pong.");
             }
 
-            Exception? failure = await handler.Exchange.ConfigureAwait(false);
+            Exception? failure = slot.Completion.Result;
+            handler.ReleaseExchange(slot, true);
             if (failure is not null)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return PingStep.Canceled;
+                }
+
                 throw new InvalidOperationException(
                     "The RawReliable Pong failed validation.",
                     failure);
@@ -193,14 +320,17 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             return PingStep.Validated;
         }
 
-        private static async Task<IRawReliableEndpoint> WaitForConnectionAsync(
+        private async Task<IRawReliableEndpoint> WaitForConnectionAsync(
             PingClientHandler handler,
-            ScenarioWorkerContext context)
+            IScenarioClock clock,
+            CancellationToken cancellationToken)
         {
             PingSignal wait = await PingWorker.WaitForSignalAsync(
+                    clock,
+                    Timeout,
                     handler.Connected.Task,
                     handler.Stopped.Task,
-                    context.CancellationToken)
+                    cancellationToken)
                 .ConfigureAwait(false);
 
             if (wait == PingSignal.Signal)
@@ -215,15 +345,22 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                     "The RawReliable client stopped before connecting.");
             }
 
-            throw new OperationCanceledException(context.CancellationToken);
+            if (wait == PingSignal.Timeout)
+            {
+                throw new InvalidOperationException(
+                    $"The RawReliable client did not connect within {Timeout}.");
+            }
+
+            throw new OperationCanceledException(cancellationToken);
         }
 
-        private async Task DisconnectAndAwaitStopAsync(
+        private static async Task DisconnectAndAwaitStopAsync(
             IRawReliableClient client,
             PingClientHandler handler,
             TaskCompletionSource<StopReason> stopped,
             IRawReliableEndpoint endpoint,
-            ScenarioWorkerContext context)
+            IScenarioClock clock,
+            TimeSpan timeout)
         {
             var reason = new UserIntention("end-to-end", "raw-reliable ping complete");
             if (!endpoint.Disconnect(reason))
@@ -231,48 +368,33 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
                 client.Stop(reason);
             }
 
-            await AwaitTerminalCallbacksAsync(
-                    handler,
-                    stopped,
-                    context.Clock,
-                    ScenarioCleanup.Deadline(context.Clock))
-                .ConfigureAwait(false);
+            Task terminal = Task.WhenAll(handler.Stopped.Task, stopped.Task);
+            if (!await PingWorker.WaitForCompletionAsync(clock, timeout, terminal)
+                    .ConfigureAwait(false))
+            {
+                throw new InvalidOperationException(
+                    $"The RawReliable client did not complete terminal callbacks within {timeout}.");
+            }
         }
 
-        private async Task StopClientAsync(
+        private static async Task StopOnFailureAsync(
             IRawReliableClient client,
             PingClientHandler handler,
             TaskCompletionSource<StopReason> stopped,
-            ScenarioWorkerContext context)
-        {
-            client.Stop(new UserIntention("end-to-end", "raw-reliable ping cleanup"));
-            await AwaitTerminalCallbacksAsync(
-                    handler,
-                    stopped,
-                    context.Clock,
-                    ScenarioCleanup.Deadline(context.Clock))
-                .ConfigureAwait(false);
-        }
-
-        private async Task TryStopClientAsync(
-            IRawReliableClient client,
-            PingClientHandler handler,
-            TaskCompletionSource<StopReason> stopped,
-            ScenarioWorkerContext context)
+            IScenarioClock clock,
+            TimeSpan timeout)
         {
             try
             {
-                await StopClientAsync(client, handler, stopped, context).ConfigureAwait(false);
+                client.Stop(new UserIntention("end-to-end", "raw-reliable ping cleanup"));
+                Task terminal = Task.WhenAll(handler.Stopped.Task, stopped.Task);
+                await PingWorker.WaitForCompletionAsync(clock, timeout, terminal)
+                    .ConfigureAwait(false);
             }
             catch
             {
-                // Bounded abandonment preserves the original failure.
+                // Best-effort cleanup preserves the original failure.
             }
-        }
-
-        private static void StopPartialServer(IRawReliableServer server)
-        {
-            server.Stop(new UserIntention("end-to-end", "partial startup cleanup"));
         }
 
         private static void StopPartialClient(IRawReliableClient client)
@@ -280,45 +402,41 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
             client.Stop(new UserIntention("end-to-end", "partial startup cleanup"));
         }
 
-        private static Task AwaitTerminalCallbacksAsync(
-            PingClientHandler handler,
-            TaskCompletionSource<StopReason> stopped,
-            TimeProvider clock,
-            long deadlineTimestamp)
-        {
-            return clock.WaitBoundedAsync(Task.WhenAll(handler.Stopped.Task, stopped.Task),
-                deadlineTimestamp,
-                CancellationToken.None);
-        }
-
         private sealed class EchoServerHandlerFactory
             : IRawReliableServerHandlerFactory<IRawReliableServerHandler>
         {
-            private readonly IMemoryRental _memory;
-            private readonly RecordingLogger _logger;
+            private readonly ILogger _logger;
+            private readonly int _payloadSize;
 
-            public EchoServerHandlerFactory(IMemoryRental memory, RecordingLogger logger)
+            public EchoServerHandlerFactory(
+                ILogger logger,
+                int payloadSize)
             {
-                _memory = memory;
                 _logger = logger;
+                _payloadSize = payloadSize;
             }
 
             public IRawReliableServerHandler? TryCreate(IEndPoint remote)
             {
-                return new EchoServerHandler(_memory, _logger);
+                return new EchoServerHandler(_logger, _payloadSize);
             }
         }
 
         private sealed class EchoServerHandler : IRawReliableServerHandler
         {
+            private readonly object _sequenceGate = new();
             private readonly PingEchoResponder<IRawReliableEndpoint> _echo;
+            private readonly ILogger _logger;
+            private readonly int _payloadSize;
             private IRawReliableEndpoint? _endpoint;
+            private int _expectedSequence;
 
-            public EchoServerHandler(IMemoryRental memory, RecordingLogger logger)
+            public EchoServerHandler(ILogger logger, int payloadSize)
             {
+                _logger = logger;
+                _payloadSize = payloadSize;
                 _echo = new PingEchoResponder<IRawReliableEndpoint>(
                     "RawReliable",
-                    memory,
                     logger,
                     endpoint => endpoint.IsConnected);
             }
@@ -330,6 +448,51 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 
             public void OnReceived(UnionDataList receivedBuffer)
             {
+                Exception? validationFailure = null;
+                lock (_sequenceGate)
+                {
+                    try
+                    {
+                        PingPayload.Validate(receivedBuffer, _payloadSize, _expectedSequence);
+                        _expectedSequence++;
+                    }
+                    catch (Exception exception)
+                    {
+                        validationFailure = exception;
+                    }
+                }
+
+                if (validationFailure is not null)
+                {
+                    _logger.e(
+                        "RawReliable server received an invalid Ping payload: {0}",
+                        validationFailure.Message);
+                    if (receivedBuffer.IsAlive)
+                    {
+                        receivedBuffer.Release();
+                    }
+
+                    try
+                    {
+                        IRawReliableEndpoint? endpoint = _endpoint;
+                        if (endpoint is not null
+                            && !endpoint.Disconnect(
+                                new UserIntention("end-to-end", "raw-reliable invalid ping payload")))
+                        {
+                            _logger.w(
+                                "RawReliable server could not disconnect the invalid Ping session.");
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        _logger.w(
+                            "RawReliable server invalid Ping disconnect failed: {0}",
+                            exception.Message);
+                    }
+
+                    return;
+                }
+
                 _echo.Echo(_endpoint, receivedBuffer);
             }
 
@@ -359,11 +522,30 @@ namespace Pontifex.EndToEndScenarios.Scenarios.Ping
 
             public IRawReliableEndpoint? Endpoint { get; private set; }
 
-            public Task<Exception?> Exchange => _exchange.Exchange;
-
-            public void PrepareExchange(int sequence)
+            public PingRawExchangeSlot PrepareExchange(int sequence)
             {
-                _exchange.PrepareExchange(sequence);
+                return _exchange.PrepareExchange(sequence);
+            }
+
+            public void ReleaseExchange(PingRawExchangeSlot slot, bool reusable)
+            {
+                _exchange.ReleaseExchange(slot, reusable);
+            }
+
+            public void CancelExchange(int sequence)
+            {
+                _exchange.CancelExchange(sequence);
+            }
+
+            public void ThrowIfFailed()
+            {
+                Exception? failure = _exchange.Failure;
+                if (failure is not null)
+                {
+                    throw new InvalidOperationException(
+                        "The RawReliable Pong protocol was violated.",
+                        failure);
+                }
             }
 
             public void OnConnected(IRawReliableEndpoint endPoint)

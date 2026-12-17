@@ -2,11 +2,11 @@
 
 ## Rationale
 
-The engine executes one shared server and one or more concurrent workers with
-deterministic manual time, bounded startup and cleanup, caller/peer
-cancellation, and exact payload codecs. Keeping it independent from concrete
-transports lets implementations register formulas without duplicating execution
-machinery.
+The engine executes one shared server and one or more concurrent workers with a
+caller-supplied clock, cancellation, shared memory and logger, first-error log
+interception, and fresh transport source builds. Keeping it independent from
+concrete transports lets implementations register formulas without duplicating
+execution machinery.
 
 ## Suite type
 
@@ -15,20 +15,21 @@ Test Suit.
 ## Root subject
 
 `ScenarioRunner` together with the tightly coupled execution group:
-`ScenarioRunException`, `ScenarioWorkerContext`,
-`IScenario`/`IScenarioServer`, `ITransportSource`/`ITransportMaterialization`,
-`StaticTransportSource`, `DynamicTransportSource`, `TimeProvider_Ext`,
-`RecordingLogger`, and `RawReliableTrackingServerHandlerFactory`.
+`IScenario`, `ScenarioServer`, `ITransportSource`, `TransportSource`,
+`ScenarioRunException`, `Pontifex.Utils.IScenarioClock`, and
+`ErrorRecordingConsumer`.
 
 ## Contract references
 
 - `Pontifex.EndToEndScenarios/Engine/ScenarioRunner.cs`
+- `Pontifex.EndToEndScenarios/Engine/ScenarioServer.cs`
 - `Pontifex.EndToEndScenarios/Engine/Abstractions/` (public contracts and DTOs)
-- `Pontifex.EndToEndScenarios/Engine/TransportSource/`
-- `Pontifex.EndToEndScenarios/Engine/Utils/TimeProvider_Ext.cs`
-- `Pontifex.EndToEndScenarios/Engine/Utils/RecordingLogger.cs`
-- `Pontifex.EndToEndScenarios/Engine/Utils/RawReliableTrackingServerHandlerFactory.cs`
-- `Tests/Pontifex.EndToEndScenarios.Tests/TestSupport/ManualTimeProvider.cs`
+- `Pontifex.EndToEndScenarios/Engine/TransportSource/TransportSource.cs`
+- `Pontifex.EndToEndScenarios/Engine/Utils/Logger/ErrorRecordingConsumer.cs`
+- `Pontifex/Utils/ScenarioClock/` (`IScenarioClock`, `Deadline`). The production
+  `ScenarioClock` adapter is test infrastructure: its contract is covered only by
+  `Tests/Pontifex.Tests/ScenarioClockTests.cs`, and this suite must not restate it.
+- `Pontifex/Utils/ScenarioClock/ManualTimeProvider.cs`
 - `Tests/Pontifex.EndToEndScenarios.Tests/TestSupport/TestClock.cs`
 - `Pontifex/Abstractions/Transports/ITransport.cs`
 - `Pontifex.Factory/ITransportFactory.cs`
@@ -48,34 +49,22 @@ Pontifex.EndToEndScenarios/                production library under test
   Pontifex.EndToEndScenarios.csproj
   Engine/
     ScenarioRunner.cs
-    TransportMaterialization.cs
+    ScenarioServer.cs                      runner-owned server lifecycle
     TransportSource/
       TransportSource.cs
-      StaticTransportSource.cs
-      DynamicTransportSource.cs
-    Abstractions/                            public contracts and DTOs
+    Abstractions/
       IScenario.cs
-      IScenarioServer.cs
       ITransportSource.cs
-      ITransportMaterialization.cs
-      ScenarioWorkerContext.cs
       ScenarioRunException.cs
-      TransportFormulaContracts.cs
-      RecordedLogMessage.cs
-    Utils/                                   supporting helpers
-      ScenarioCleanup.cs
-      ServerHandlerTracker.cs
-      TimeProvider_Ext.cs
-      RecordingLogger.cs
-      RawReliableTrackingServerHandlerFactory.cs
+    Utils/
+      Logger/
+        ErrorRecordingConsumer.cs
   Scenarios/
     Ping/                                  scenario implementations
 Tests/Pontifex.EndToEndScenarios.Tests/    this test project
   Pontifex.EndToEndScenarios.Tests.csproj
   TestSupport/
-    ManualTimeProvider.cs                  shared manual clock
     TestClock.cs                           shared timer-aware clock
-    RecordingLoggerAssertions.cs           NUnit assertions over RecordingLogger
   ScenarioEngine/                          this suite
     README.md
     Coverage.md
@@ -85,10 +74,9 @@ Tests/Pontifex.EndToEndScenarios.Tests/    this test project
       FakeTransportSource.cs
       FakeTransportFactory.cs
     Tests/
+      ErrorRecordingConsumerTests.cs
       ScenarioRunnerTests.cs
-      RecordingLoggerTests.cs
       TransportSourceTests.cs
-      RawReliableTrackingServerHandlerFactoryTests.cs
 ```
 
 There are no groups in this suite.
@@ -102,10 +90,11 @@ Tests rules.
 
 ## Harness layout
 
-`Harness/` contains hand-written fakes for scenarios, servers, sources,
-materializations, transports, compilers, factories, and provider contexts. The
-shared `TestSupport/ManualTimeProvider.cs` and `TestSupport/TestClock.cs` live at
-the test-project root and are reused by every suite; sibling suites do not copy
+`Harness/` contains hand-written fakes for scenarios, sources,
+transports, compilers, and factories. The shared
+`TestSupport/TestClock.cs` lives at the test-project root and is reused by every
+suite; it derives from the production
+`Pontifex/Utils/ScenarioClock/ManualTimeProvider.cs`. Sibling suites do not copy
 or reference this suite's harness.
 
 There are no harness self-tests, so the `EndToEnd.ScenarioEngine.Harness`
@@ -121,8 +110,8 @@ unique even when two fixtures share a method name.
 
 - Suite root category: `EndToEnd.ScenarioEngine`
 - Additional filtering categories: none
-- Harness category: `EndToEnd.ScenarioEngine.Harness` (declared for future harness
-  self-tests, currently unused)
+- Harness category: `EndToEnd.ScenarioEngine.Harness` (declared for future
+  harness self-tests, currently unused)
 
 ## Commands
 
@@ -135,11 +124,11 @@ dotnet test Tests/Pontifex.EndToEndScenarios.Tests/Pontifex.EndToEndScenarios.Te
 
 ## Adding tests
 
-Add suite test files under `ScenarioEngine/Tests/`. Keep every fixture
-marked with `[Category("EndToEnd.ScenarioEngine")]`. Use the shared
-`ManualTimeProvider` and `TestClock` from `TestSupport/` and the local harness; do
-not use real sleeps, wall-clock assertions, or concrete transports. Update
-`Coverage.md` and `required-tests.txt` in the same change.
+Add suite test files under `ScenarioEngine/Tests/`. Keep every fixture marked
+with `[Category("EndToEnd.ScenarioEngine")]`. Use the shared `TestClock` from
+`TestSupport/` when a test needs a clock, and the local harness; do not use real
+sleeps, wall-clock assertions, or concrete transports. Update `Coverage.md` and
+`required-tests.txt` in the same change.
 
 ## Out of scope
 
@@ -148,6 +137,7 @@ not use real sleeps, wall-clock assertions, or concrete transports. Update
 - Transport-specific Ping scenarios and codec proofs (owned by the
   `EndToEnd.PingScenario` suite).
 - Performance benchmarking and throughput thresholds.
+- Timeouts, phase budgets, and hang detection; the engine has none.
 
 ## Rules
 

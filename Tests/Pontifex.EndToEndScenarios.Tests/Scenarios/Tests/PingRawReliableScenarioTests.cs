@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,6 +8,7 @@ using Pontifex.EndToEndScenarios.Scenarios.Ping;
 using Pontifex.EndToEndScenarios.Scenarios.Harness;
 using Pontifex.StopReasons;
 using Pontifex.Utils;
+using Scriba;
 
 namespace Pontifex.EndToEndScenarios.Scenarios;
 
@@ -15,111 +17,67 @@ namespace Pontifex.EndToEndScenarios.Scenarios;
 [Category("EndToEnd.PingScenario.RawReliable")]
 public sealed class PingRawReliableScenarioTests
 {
-    private static readonly TimeSpan PhaseBudget = TimeSpan.FromSeconds(10);
 
     [Test]
     public async Task Null_duration_performs_exactly_one_validated_exchange()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.FromSeconds(1), 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            var client = await StartAndConnectAsync(materialization);
+            var worker = RunWorker(scenario, source, clock);
+            var client = await StartAndConnectAsync(source);
 
             await worker;
 
             Assert.Multiple(() =>
             {
                 Assert.That(client.Endpoint!.SendCount, Is.EqualTo(1));
-                Assert.That(materialization.Server!.Sessions.Single().Endpoint.SendCount, Is.EqualTo(1));
+                Assert.That(source.Server!.Sessions.Single().Endpoint.SendCount, Is.EqualTo(1));
             });
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
+
     [Test]
-    public async Task First_exchange_precedes_the_inter_operation_delay()
+    public async Task Second_ping_is_sent_after_the_first_pong_without_advancing_the_clock()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.FromSeconds(1), 10, TimeSpan.FromSeconds(2));
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10, TimeSpan.FromSeconds(2));
+        var (source, server) = await StartServerAsync(scenario);
         using var stop = new CancellationTokenSource();
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock, stop.Token));
-            await StartAndConnectAsync(materialization);
-            var session = materialization.Server!.Sessions.Single();
+            var worker = RunWorker(scenario, source, clock, stop.Token);
+            await StartAndConnectAsync(source);
+            var session = source.Server!.Sessions.Single();
 
-            // The clock is not advanced, so a correct scenario sends the first Ping
-            // before it ever consults the inter-operation delay.
-            await session.Endpoint.WaitForSendCountAsync(1);
-
-            stop.Cancel();
-            await worker;
-
-            Assert.That(session.Endpoint.SendCount, Is.EqualTo(1));
-        }
-        finally
-        {
-            await DisposeServerAsync(server, clock);
-        }
-    }
-
-    [Test]
-    public async Task Advancing_the_clock_by_the_delay_produces_a_second_validated_exchange()
-    {
-        var delay = TimeSpan.FromSeconds(0.1);
-        var clock = new TestClock();
-        var scenario = NewScenario(delay, 10, TimeSpan.FromSeconds(2));
-        var (materialization, server) = await StartServerAsync(scenario, clock);
-        using var stop = new CancellationTokenSource();
-        try
-        {
-            Task delayRegistered = clock.WaitForTimerAsync(delay);
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock, stop.Token));
-            await StartAndConnectAsync(materialization);
-            var session = materialization.Server!.Sessions.Single();
-
-            await session.Endpoint.WaitForSendCountAsync(1);
-            await delayRegistered;
-            clock.Advance(delay);
+            // There is no inter-operation delay, so the replacement Ping follows
+            // the confirmed Pong immediately.
             await session.Endpoint.WaitForSendCountAsync(2);
 
             stop.Cancel();
             await worker;
 
-            Assert.That(session.Endpoint.SendCount, Is.EqualTo(2));
+            Assert.That(session.Endpoint.SendCount, Is.GreaterThanOrEqualTo(2));
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
-    [Test]
-    public void Negative_delay_is_rejected()
-    {
-        Assert.That(
-            () => _ = new PingRawReliableScenario(TimeSpan.FromTicks(-1), 10),
-            Throws.TypeOf<ArgumentOutOfRangeException>());
-    }
 
     [Test]
     public void Payload_below_ten_is_rejected()
     {
         Assert.That(
-            () => _ = new PingRawReliableScenario(TimeSpan.Zero, 9),
+            () => _ = new PingRawReliableScenario(9),
             Throws.TypeOf<ArgumentOutOfRangeException>());
     }
 
@@ -127,9 +85,39 @@ public sealed class PingRawReliableScenarioTests
     public void Duration_is_preserved()
     {
         var duration = TimeSpan.FromSeconds(2);
-        var scenario = NewScenario(TimeSpan.Zero, 10, duration);
+        var scenario = NewScenario(10, duration);
 
         Assert.That(scenario.Duration, Is.EqualTo(duration));
+    }
+
+    [Test]
+    public void Default_configuration_uses_two_in_flight_pings_and_ten_second_timeout()
+    {
+        var scenario = new PingRawReliableScenario(10);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(scenario.MaxPingsInProgress, Is.EqualTo(1));
+            Assert.That(scenario.Timeout, Is.EqualTo(TimeSpan.FromSeconds(10)));
+        });
+    }
+
+    [Test]
+    public void Timeout_outside_allowed_range_is_rejected()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(
+                () => _ = new PingRawReliableScenario(10, timeout: TimeSpan.Zero),
+                Throws.TypeOf<ArgumentOutOfRangeException>()
+                    .With.Property("ParamName").EqualTo("timeout"));
+            Assert.That(
+                () => _ = new PingRawReliableScenario(
+                    10,
+                    timeout: TimeSpan.FromHours(24) + TimeSpan.FromSeconds(1)),
+                Throws.TypeOf<ArgumentOutOfRangeException>()
+                    .With.Property("ParamName").EqualTo("timeout"));
+        });
     }
 
     [TestCase(0)]
@@ -138,7 +126,7 @@ public sealed class PingRawReliableScenarioTests
     public void Duration_outside_one_second_and_twenty_four_hours_is_rejected(double seconds)
     {
         Assert.That(
-            () => _ = NewScenario(TimeSpan.Zero, 10, TimeSpan.FromSeconds(seconds)),
+            () => _ = NewScenario(10, TimeSpan.FromSeconds(seconds)),
             Throws.TypeOf<ArgumentOutOfRangeException>()
                 .With.Property("ParamName").EqualTo("duration"));
     }
@@ -147,18 +135,16 @@ public sealed class PingRawReliableScenarioTests
     public async Task Delayed_client_terminal_callbacks_are_awaited()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await materialization.ClientBuilt.Task;
-            var client = materialization.Clients[0];
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
             client.HoldTerminalCallbacks = true;
             await client.Started.Task;
-            client.Connect(materialization.Server!.ConnectSession());
+            client.Connect(source.Server!.ConnectSession());
 
             await client.StopCalled;
             Assert.That(worker.IsCompleted, Is.False,
@@ -169,7 +155,7 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
@@ -177,20 +163,18 @@ public sealed class PingRawReliableScenarioTests
     public async Task Corrupt_pong_fails()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await materialization.ClientBuilt.Task;
-            var client = materialization.Clients[0];
-            var session = materialization.Server!.ConnectSession();
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
             session.Endpoint.Deliver = payload =>
             {
                 payload.Release();
-                client.DeliverToClient(PingPayload.Create(materialization.Memory, 10, 999));
+                client.DeliverToClient(PingPayload.Create(source.Memory, 10, 999));
             };
             await client.Started.Task;
             client.Connect(session);
@@ -201,7 +185,286 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Connection_timeout_fails_when_the_client_never_connects()
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var clock = new TestClock();
+        var scenario = NewScenario(10, timeout: timeout);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            await client.Started.Task;
+
+            await clock.WaitForTimerRegistrationAsync(1);
+            clock.Advance(timeout);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("did not connect"));
+            Assert.That(clock.PendingTimerCount, Is.Zero);
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Lost_pong_times_out_and_fails()
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var clock = new TestClock();
+        var scenario = NewScenario(10, timeout: timeout);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
+            session.Endpoint.Deliver = payload => payload.Release();
+            await client.Started.Task;
+            client.Connect(session);
+            await session.Received;
+
+            await clock.WaitForTimerRegistrationAsync(2);
+            clock.Advance(timeout);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("Pong"));
+            Assert.That(clock.PendingTimerCount, Is.Zero);
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Corrupt_request_disconnects_server_and_fails()
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var clock = new TestClock();
+        var scenario = NewScenario(10, timeout: timeout);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
+            client.ConfigureEndpoint = endpoint =>
+            {
+                Action<UnionDataList> next = endpoint.Deliver!;
+                endpoint.Deliver = payload =>
+                {
+                    var bytes = (MultiRefByteArray)payload.Elements[0].Bytes!;
+                    bytes[5] ^= 0xFF;
+                    next(payload);
+                };
+            };
+            await client.Started.Task;
+            client.Connect(session);
+            await session.Received;
+
+            Assert.That(session.Endpoint.Connected, Is.False);
+
+            await clock.WaitForTimerRegistrationAsync(2);
+            clock.Advance(timeout);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("Pong"));
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Unexpected_client_stop_after_final_exchange_fails()
+    {
+        var clock = new TestClock();
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
+            session.Endpoint.Deliver = payload =>
+            {
+                payload.Release();
+                client.DeliverToClient(PingPayload.Create(source.Memory, 10, 0));
+                client.Stop(new UserIntention("test", "unexpected stop after final exchange"));
+            };
+            await client.Started.Task;
+            client.Connect(session);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("stopped unexpectedly"));
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Duplicate_pong_during_teardown_fails()
+    {
+        var clock = new TestClock();
+        var tracking = new TrackingMemoryRental();
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            client.HoldTerminalCallbacks = true;
+            await client.Started.Task;
+            client.Connect(source.Server!.ConnectSession());
+            await client.StopCalled;
+
+            client.DeliverToClient(PingPayload.Create(tracking, 10, 0));
+            client.ReleaseTerminalCallbacks();
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.Multiple(() =>
+            {
+                Assert.That(failure.Message, Does.Contain("Pong"));
+                Assert.That(failure.InnerException!.Message, Does.Contain("unexpected"));
+            });
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+
+        Assert.That(tracking.Acquired, Is.GreaterThan(0));
+        Assert.That(tracking.Acquired, Is.EqualTo(tracking.Released));
+    }
+
+    [Test]
+    public async Task Cleanup_wait_times_out_when_terminal_callbacks_are_missing()
+    {
+        var timeout = TimeSpan.FromSeconds(5);
+        var clock = new TestClock();
+        var scenario = NewScenario(10, timeout: timeout);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            client.HoldTerminalCallbacks = true;
+            await client.Started.Task;
+            client.Connect(source.Server!.ConnectSession());
+            await client.StopCalled;
+
+            await clock.WaitForTimerRegistrationAsync(2);
+            clock.Advance(timeout);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("terminal callbacks"));
+
+            client.ReleaseTerminalCallbacks();
+            Assert.That(clock.PendingTimerCount, Is.Zero);
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Duplicate_pong_after_exchange_completion_fails()
+    {
+        var clock = new TestClock();
+        var tracking = new TrackingMemoryRental();
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
+            session.Endpoint.Deliver = payload =>
+            {
+                payload.Release();
+                client.DeliverToClient(PingPayload.Create(tracking, 10, 0));
+                client.DeliverToClient(PingPayload.Create(tracking, 10, 0));
+            };
+            await client.Started.Task;
+            client.Connect(session);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.Multiple(() =>
+            {
+                Assert.That(failure.Message, Does.Contain("Pong"));
+                Assert.That(failure.InnerException!.Message, Does.Contain("unexpected"));
+            });
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+
+        Assert.That(tracking.Acquired, Is.GreaterThan(0));
+        Assert.That(tracking.Acquired, Is.EqualTo(tracking.Released));
+    }
+
+    [Test]
+    public async Task Default_window_detects_reordered_pongs()
+    {
+        var clock = new TestClock();
+        var scenario = new PingRawReliableScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
+            var heldPongs = new List<UnionDataList>();
+            session.Endpoint.Deliver = payload =>
+            {
+                lock (heldPongs)
+                {
+                    heldPongs.Add(payload);
+                }
+            };
+            await client.Started.Task;
+            client.Connect(session);
+            await session.Endpoint.WaitForSendCountAsync(2);
+
+            UnionDataList first;
+            UnionDataList second;
+            lock (heldPongs)
+            {
+                first = heldPongs[0];
+                second = heldPongs[1];
+            }
+
+            client.DeliverToClient(second);
+            client.DeliverToClient(first);
+
+            Exception failure = await CaptureFailureAsync(worker);
+            Assert.That(failure.Message, Does.Contain("Pong"));
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
         }
     }
 
@@ -210,11 +473,11 @@ public sealed class PingRawReliableScenarioTests
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
         try
         {
-            var session = materialization.Server!.ConnectSession();
+            var session = source.Server!.ConnectSession();
             session.Endpoint.Connected = false;
             UnionDataList payload = PingPayload.Create(tracking, 10, 0);
 
@@ -228,74 +491,28 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
-    [Test]
-    public async Task Server_disposal_waits_for_session_callbacks()
-    {
-        var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
-        var fakeServer = materialization.Server!;
-        var session = fakeServer.ConnectSession();
-        fakeServer.HoldSessionStops = true;
 
-        long deadline = clock.AddDuration(
-            clock.GetTimestamp(),
-            PhaseBudget);
-        Task disposal = server.DisposeAsync(clock, deadline);
-        await fakeServer.StopCalled;
-
-        Assert.That(disposal.IsCompleted, Is.False,
-            "disposal must wait for the tracked session callback");
-
-        fakeServer.CompleteSessionStops();
-        await disposal;
-        Assert.That(session.Endpoint.IsConnected, Is.False);
-    }
-
-    [Test]
-    public async Task Server_disposal_times_out_at_the_injected_deadline()
-    {
-        var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
-        var fakeServer = materialization.Server!;
-        var session = fakeServer.ConnectSession();
-        fakeServer.HoldSessionStops = true;
-
-        long deadline = clock.AddDuration(
-            clock.GetTimestamp(),
-            TimeSpan.FromSeconds(1));
-        clock.Advance(TimeSpan.FromSeconds(1));
-
-        Exception failure = await CaptureFailureAsync(server.DisposeAsync(clock, deadline));
-        Assert.That(failure, Is.TypeOf<TimeoutException>());
-
-        fakeServer.CompleteSessionStops();
-        Assert.That(session.Handler, Is.Not.Null);
-    }
 
     [Test]
     public async Task Successful_exchange_owns_every_rented_message()
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await StartAndConnectAsync(materialization);
+            var worker = RunWorker(scenario, source, clock);
+            await StartAndConnectAsync(source);
             await worker;
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
 
         Assert.That(tracking.Acquired, Is.GreaterThan(0));
@@ -307,16 +524,14 @@ public sealed class PingRawReliableScenarioTests
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await materialization.ClientBuilt.Task;
-            var client = materialization.Clients[0];
-            var session = materialization.Server!.ConnectSession();
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
             session.Endpoint.Deliver = payload =>
             {
                 payload.Release();
@@ -329,7 +544,7 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
 
         Assert.That(tracking.Acquired, Is.GreaterThan(0));
@@ -341,27 +556,22 @@ public sealed class PingRawReliableScenarioTests
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.FromSeconds(0.1), 10, TimeSpan.FromSeconds(2));
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10, TimeSpan.FromSeconds(2));
+        var (source, server) = await StartServerAsync(scenario, tracking);
         using var stop = new CancellationTokenSource();
         try
         {
-            Task delayRegistered = clock.WaitForTimerAsync(TimeSpan.FromSeconds(0.1));
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock, stop.Token));
-            await StartAndConnectAsync(materialization);
-            var session = materialization.Server!.Sessions.Single();
+            var worker = RunWorker(scenario, source, clock, stop.Token);
+            await StartAndConnectAsync(source);
+            var session = source.Server!.Sessions.Single();
             await session.Endpoint.WaitForSendCountAsync(1);
-            await delayRegistered;
-            clock.Advance(TimeSpan.FromSeconds(0.1));
-            await session.Endpoint.WaitForSendCountAsync(2);
+
             stop.Cancel();
             await worker;
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
 
         Assert.That(tracking.Acquired, Is.GreaterThan(0));
@@ -397,16 +607,14 @@ public sealed class PingRawReliableScenarioTests
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await materialization.ClientBuilt.Task;
-            var client = materialization.Clients[0];
-            var session = materialization.Server!.ConnectSession();
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            var session = source.Server!.ConnectSession();
             session.Endpoint.SendThrows = true;
             await client.Started.Task;
             client.Connect(session);
@@ -417,7 +625,7 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
 
         Assert.That(tracking.Acquired, Is.GreaterThan(0));
@@ -428,13 +636,13 @@ public sealed class PingRawReliableScenarioTests
     public async Task Server_init_failure_stops_the_partial_transport()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var materialization = new FakeRawReliableTransportMaterialization();
+        var scenario = NewScenario(10);
+        var source = new FakeRawReliableTransportSource();
         var fakeServer = new FakeRawReliableServer { InitResult = false };
-        materialization.ServerOverride = fakeServer;
+        source.ServerOverride = fakeServer;
 
         Exception failure = await CaptureFailureAsync(
-            () => scenario.StartServerAsync(materialization));
+            () => ScenarioServer.StartAsync(scenario, source, source.Memory, source.Logger));
 
         Assert.Multiple(() =>
         {
@@ -449,13 +657,13 @@ public sealed class PingRawReliableScenarioTests
     public async Task Server_start_failure_stops_the_partial_transport()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var materialization = new FakeRawReliableTransportMaterialization();
+        var scenario = NewScenario(10);
+        var source = new FakeRawReliableTransportSource();
         var fakeServer = new FakeRawReliableServer { StartResult = false };
-        materialization.ServerOverride = fakeServer;
+        source.ServerOverride = fakeServer;
 
         Exception failure = await CaptureFailureAsync(
-            () => scenario.StartServerAsync(materialization));
+            () => ScenarioServer.StartAsync(scenario, source, source.Memory, source.Logger));
 
         Assert.Multiple(() =>
         {
@@ -471,16 +679,14 @@ public sealed class PingRawReliableScenarioTests
     public async Task Client_init_failure_stops_the_partial_transport()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
         var fakeClient = new FakeRawReliableClient { InitResult = false };
-        materialization.ClientFactory = () => fakeClient;
+        source.ClientFactory = () => fakeClient;
         try
         {
             Exception failure = await CaptureFailureAsync(
-                scenario.RunWorkerAsync(
-                    server,
-                    WorkerContext(materialization, clock)));
+                RunWorker(scenario, source, clock));
 
             Assert.Multiple(() =>
             {
@@ -492,7 +698,7 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
@@ -500,16 +706,14 @@ public sealed class PingRawReliableScenarioTests
     public async Task Client_start_failure_stops_the_partial_transport()
     {
         var clock = new TestClock();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario);
         var fakeClient = new FakeRawReliableClient { StartResult = false };
-        materialization.ClientFactory = () => fakeClient;
+        source.ClientFactory = () => fakeClient;
         try
         {
             Exception failure = await CaptureFailureAsync(
-                scenario.RunWorkerAsync(
-                    server,
-                    WorkerContext(materialization, clock)));
+                RunWorker(scenario, source, clock));
 
             Assert.Multiple(() =>
             {
@@ -522,59 +726,184 @@ public sealed class PingRawReliableScenarioTests
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
     }
 
-    private static PingRawReliableScenario NewScenario(
-        TimeSpan delay,
-        int payloadSize,
-        TimeSpan? duration = null)
+    [Test]
+    public void Negative_max_pings_in_progress_is_rejected()
     {
-        return new PingRawReliableScenario(delay, payloadSize, duration);
+        Assert.That(
+            () => _ = NewScenario(10, maxPingsInProgress: -1),
+            Throws.TypeOf<ArgumentOutOfRangeException>()
+                .With.Property("ParamName").EqualTo("maxPingsInProgress"));
     }
 
-    private static ScenarioWorkerContext WorkerContext(
-        FakeRawReliableTransportMaterialization materialization,
+    [Test]
+    public async Task Null_duration_sends_the_full_window_and_waits_for_pongs()
+    {
+        var clock = new TestClock();
+        var scenario = NewScenario(10, maxPingsInProgress: 3);
+        var (source, server) = await StartServerAsync(scenario);
+        try
+        {
+            var worker = RunWorker(scenario, source, clock);
+            var client = await StartAndConnectAsync(source);
+
+            await worker;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(client.Endpoint!.SendCount, Is.EqualTo(4));
+                Assert.That(source.Server!.Sessions.Single().Endpoint.SendCount, Is.EqualTo(4));
+            });
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Max_pings_in_progress_starts_the_full_window_before_any_pong()
+    {
+        var clock = new TestClock();
+        var scenario = NewScenario(10, TimeSpan.FromSeconds(10), maxPingsInProgress: 3);
+        var (source, server) = await StartServerAsync(scenario);
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            var worker = RunWorker(scenario, source, clock, stop.Token);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
+            await client.Started.Task;
+            var session = source.Server!.ConnectSession();
+            var heldPongs = new List<UnionDataList>();
+            session.Endpoint.Deliver = payload =>
+            {
+                lock (heldPongs)
+                {
+                    heldPongs.Add(payload);
+                }
+            };
+            client.Connect(session);
+
+            // maxPingsInProgress = 3 means four unconfirmed Pings are allowed.
+            await client.Endpoint!.WaitForSendCountAsync(4);
+            Assert.Multiple(() =>
+            {
+                Assert.That(client.Endpoint.SendCount, Is.EqualTo(4));
+                Assert.That(session.Endpoint.SendCount, Is.EqualTo(4));
+            });
+
+            UnionDataList firstPong;
+            lock (heldPongs)
+            {
+                firstPong = heldPongs[0];
+                heldPongs.RemoveAt(0);
+            }
+
+            client.DeliverToClient(firstPong);
+            await client.Endpoint.WaitForSendCountAsync(5);
+            Assert.That(client.Endpoint.SendCount, Is.EqualTo(5));
+
+            stop.Cancel();
+            await worker;
+        }
+        finally
+        {
+            await DisposeServerAsync(server);
+        }
+    }
+
+    [Test]
+    public async Task Server_rejects_invalid_ping_payload_and_logs_error()
+    {
+        var clock = new TestClock();
+        var consumer = new ErrorRecordingConsumer();
+        var logger = new Logger(new ILogConsumer[] { consumer });
+        var scenario = NewScenario(10);
+        var source = new FakeRawReliableTransportSource(logger: logger);
+        ScenarioServer server = await ScenarioServer.StartAsync(
+            scenario,
+            source,
+            source.Memory,
+            source.Logger);
+        try
+        {
+            var session = source.Server!.ConnectSession();
+            UnionDataList invalid = PingPayload.Create(source.Memory, 10, 5);
+
+            session.Handler.OnReceived(invalid);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(consumer.HasError, Is.True);
+                Assert.That(consumer.FirstError, Does.Contain("invalid Ping payload"));
+                Assert.That(invalid.IsAlive, Is.False);
+                Assert.That(session.Endpoint.SendCount, Is.Zero);
+                Assert.That(session.Endpoint.Connected, Is.False);
+            });
+        }
+        finally
+        {
+            await server.DisposeAsync();
+        }
+
+        await Task.CompletedTask;
+    }
+
+    private static PingRawReliableScenario NewScenario(
+        int payloadSize,
+        TimeSpan? duration = null,
+        int maxPingsInProgress = 0,
+        TimeSpan? timeout = null)
+    {
+        return new PingRawReliableScenario(
+            payloadSize,
+            duration,
+            maxPingsInProgress,
+            timeout);
+    }
+
+    private static Task RunWorker(
+        PingRawReliableScenario scenario,
+        FakeRawReliableTransportSource source,
         TestClock clock,
         CancellationToken cancellationToken = default)
     {
-        return new ScenarioWorkerContext(
-            materialization,
+        return scenario.RunWorkerAsync(
+            source,
             clock,
+            source.Memory,
+            source.Logger,
             cancellationToken,
             0);
     }
 
-    private static async Task<(FakeRawReliableTransportMaterialization Materialization, IScenarioServer Server)>
+    private static async Task<(FakeRawReliableTransportSource Source, ScenarioServer Server)>
         StartServerAsync(
             PingRawReliableScenario scenario,
-            TestClock clock,
             IMemoryRental? memory = null)
     {
-        var materialization = new FakeRawReliableTransportMaterialization(memory: memory);
-        IScenarioServer server = await scenario.StartServerAsync(materialization);
-        return (materialization, server);
+        var source = new FakeRawReliableTransportSource(memory: memory);
+        ScenarioServer server = await ScenarioServer.StartAsync(scenario, source, source.Memory, source.Logger);
+        return (source, server);
     }
 
     private static async Task<FakeRawReliableClient> StartAndConnectAsync(
-        FakeRawReliableTransportMaterialization materialization)
+        FakeRawReliableTransportSource source)
     {
-        await materialization.ClientBuilt.Task;
-        var client = materialization.Clients[0];
+        await source.ClientBuilt.Task;
+        var client = source.Clients[0];
         await client.Started.Task;
-        client.Connect(materialization.Server!.ConnectSession());
+        client.Connect(source.Server!.ConnectSession());
         return client;
     }
 
-    private static async Task DisposeServerAsync(
-        IScenarioServer server,
-        TestClock clock)
+    private static Task DisposeServerAsync(ScenarioServer server)
     {
-        long deadline = clock.AddDuration(
-            clock.GetTimestamp(),
-            PhaseBudget);
-        await server.DisposeAsync(clock, deadline);
+        return server.DisposeAsync();
     }
 
     private static async Task<Exception> CaptureFailureAsync(Func<Task> operation)
@@ -628,25 +957,23 @@ public sealed class PingRawReliableScenarioTests
     {
         var clock = new TestClock();
         var tracking = new TrackingMemoryRental();
-        var scenario = NewScenario(TimeSpan.Zero, 10);
-        var (materialization, server) = await StartServerAsync(scenario, clock, tracking);
+        var scenario = NewScenario(10);
+        var (source, server) = await StartServerAsync(scenario, tracking);
         try
         {
-            var worker = scenario.RunWorkerAsync(
-                server,
-                WorkerContext(materialization, clock));
-            await materialization.ClientBuilt.Task;
-            var client = materialization.Clients[0];
+            var worker = RunWorker(scenario, source, clock);
+            await source.ClientBuilt.Task;
+            var client = source.Clients[0];
             client.ConfigureEndpoint = configure;
             await client.Started.Task;
-            client.Connect(materialization.Server!.ConnectSession());
+            client.Connect(source.Server!.ConnectSession());
 
             Exception failure = await CaptureFailureAsync(worker);
             Assert.That(failure.Message, Does.Contain(expectedMessageFragment));
         }
         finally
         {
-            await DisposeServerAsync(server, clock);
+            await DisposeServerAsync(server);
         }
 
         Assert.That(tracking.Acquired, Is.GreaterThan(0));

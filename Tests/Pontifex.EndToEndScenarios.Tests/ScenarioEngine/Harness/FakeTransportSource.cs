@@ -1,83 +1,44 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
-using System.Threading.Tasks;
 using Actuarius.Memory;
+using Scriba;
 
 namespace Pontifex.EndToEndScenarios.Harness;
 
 /// <summary>
-/// Scripted transport source double for runner tests. Every materialization can be
-/// gated, failed, or completed with a fresh materialization.
+/// Scripted transport source double for runner tests. Every build can be recorded
+/// or failed for tests that need a controlled startup failure.
 /// </summary>
 public sealed class FakeTransportSource : ITransportSource
 {
-    private int _buildCalls;
-
-    public FakeTransportSource(TransportType type = TransportType.RawReliable)
-    {
-        Type = type;
-    }
-
-    public TransportType Type { get; }
-
-    public Func<Task<ITransportMaterialization>>? OnBuild { get; set; }
-
-    public int BuildCalls => Volatile.Read(ref _buildCalls);
-
-    public Task<ITransportMaterialization> Build()
-    {
-        Interlocked.Increment(ref _buildCalls);
-        return OnBuild is not null
-            ? OnBuild()
-            : Task.FromResult<ITransportMaterialization>(new FakeTransportMaterialization(Type));
-    }
-}
-
-public sealed class FakeTransportMaterialization : ITransportMaterialization
-{
     private readonly List<FakeTransport> _built = new();
-    private readonly TaskCompletionSource<bool> _disposed =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int _disposeState;
+    private int _buildServerCalls;
+    private int _buildClientCalls;
 
-    public FakeTransportMaterialization(
+    public FakeTransportSource(
         TransportType type = TransportType.RawReliable,
-        string id = "fake-instance",
-        RecordingLogger? logger = null,
-        IMemoryRental? memory = null,
-        TransportFormulaPair? formulas = null,
-        Func<ValueTask>? onDispose = null)
+        string? serverFormula = null,
+        string? clientFormula = null)
     {
         Type = type;
-        Id = id;
-        Logger = logger ?? new RecordingLogger();
-        Memory = memory ?? MemoryRental.Shared;
-        Formulas = formulas ?? new TransportFormulaPair($"{id}-server", $"{id}-client");
-        OnDispose = onDispose;
+        ServerFormula = serverFormula ?? $"{type}-server";
+        ClientFormula = clientFormula ?? $"{type}-client";
     }
 
     public TransportType Type { get; }
 
-    public string Id { get; }
+    public string ServerFormula { get; }
 
-    public TransportFormulaPair Formulas { get; }
+    public string ClientFormula { get; }
 
-    public RecordingLogger Logger { get; }
+    public Exception? BuildServerException { get; set; }
 
-    public IMemoryRental Memory { get; }
+    public Exception? BuildClientException { get; set; }
 
-    public Func<ValueTask>? OnDispose { get; set; }
+    public int BuildServerCalls => Volatile.Read(ref _buildServerCalls);
 
-    public int BuildServerCalls { get; private set; }
-
-    public int BuildClientCalls { get; private set; }
-
-    public int DisposeCalls { get; private set; }
-
-    public bool IsDisposed => Volatile.Read(ref _disposeState) != 0;
-
-    public Task Disposed => _disposed.Task;
+    public int BuildClientCalls => Volatile.Read(ref _buildClientCalls);
 
     public IReadOnlyList<FakeTransport> Built
     {
@@ -90,39 +51,26 @@ public sealed class FakeTransportMaterialization : ITransportMaterialization
         }
     }
 
-    public ITransport BuildServer()
+    public ITransport BuildServer(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
-        BuildServerCalls++;
-        return Add(new FakeTransport(Type, Formulas.ServerFormula, Logger, Memory));
+        Interlocked.Increment(ref _buildServerCalls);
+        if (BuildServerException is not null)
+        {
+            throw BuildServerException;
+        }
+
+        return Add(new FakeTransport(Type, ServerFormula, logger, memory));
     }
 
-    public ITransport BuildClient()
+    public ITransport BuildClient(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
-        BuildClientCalls++;
-        return Add(new FakeTransport(Type, Formulas.ClientFormula, Logger, Memory));
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        Interlocked.Increment(ref _buildClientCalls);
+        if (BuildClientException is not null)
         {
-            return;
+            throw BuildClientException;
         }
 
-        DisposeCalls++;
-        try
-        {
-            if (OnDispose is not null)
-            {
-                await OnDispose().ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            _disposed.TrySetResult(true);
-        }
+        return Add(new FakeTransport(Type, ClientFormula, logger, memory));
     }
 
     private FakeTransport Add(FakeTransport transport)
@@ -133,13 +81,5 @@ public sealed class FakeTransportMaterialization : ITransportMaterialization
         }
 
         return transport;
-    }
-
-    private void ThrowIfDisposed()
-    {
-        if (Volatile.Read(ref _disposeState) != 0)
-        {
-            throw new ObjectDisposedException(nameof(FakeTransportMaterialization));
-        }
     }
 }

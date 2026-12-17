@@ -146,6 +146,8 @@ public sealed class FakeCompiler : ITransportCompiler
 
 public sealed class FakeTransport : ITransport
 {
+    private readonly TaskCompletionSource<bool> _stopCalled =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Action<StopReason>? _onStopped;
 
     public FakeTransport(
@@ -171,9 +173,13 @@ public sealed class FakeTransport : ITransport
 
     public bool StartResult { get; set; } = true;
 
+    public Exception? StopException { get; set; }
+
     public int StartCount { get; private set; }
 
     public int StopCount { get; private set; }
+
+    public Task StopCalled => _stopCalled.Task;
 
     public ILogger Log { get; }
 
@@ -196,6 +202,12 @@ public sealed class FakeTransport : ITransport
     public bool Stop(StopReason? reason = null)
     {
         StopCount++;
+        _stopCalled.TrySetResult(true);
+        if (StopException is not null)
+        {
+            throw StopException;
+        }
+
         if (!IsStarted)
         {
             return false;
@@ -210,34 +222,5 @@ public sealed class FakeTransport : ITransport
 
     public void GetControls(List<IControl> dst, Predicate<IControl>? predicate = null)
     {
-    }
-}
-
-/// <summary>
-/// Provider context double with an optional hanging disposal used to prove
-/// bounded failure cleanup.
-/// </summary>
-public sealed class FakeAsyncContext : IAsyncDisposable
-{
-    private readonly TaskCompletionSource<bool> _completed =
-        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public Func<ValueTask>? OnDispose { get; set; }
-
-    public int DisposeCalls { get; private set; }
-
-    public Task Completed => _completed.Task;
-
-    public ValueTask DisposeAsync()
-    {
-        DisposeCalls++;
-        try
-        {
-            return OnDispose?.Invoke() ?? ValueTask.CompletedTask;
-        }
-        finally
-        {
-            _completed.TrySetResult(true);
-        }
     }
 }

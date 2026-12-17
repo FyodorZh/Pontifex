@@ -103,6 +103,8 @@ public sealed class FakeRRReliableClient : IRRReliableClientTransport
 
     public Action<int>? RequestDelivered { get; set; }
 
+    public Func<FakeRRRequestSession, UnionDataList, SendResult>? DeliverResponseOverride { get; set; }
+
     public TransportType Type => TransportType.RRReliable;
 
     public string Name => "fake-rr-reliable-client";
@@ -416,6 +418,11 @@ public sealed class FakeRRReliableClient : IRRReliableClientTransport
                     return SendResult.Ok;
                 }
 
+                if (DeliverResponseOverride is not null)
+                {
+                    return DeliverResponseOverride(session, payload);
+                }
+
                 return DeliverResponse(session, payload);
             },
             onFinish: type => DeliverFinish(session, type))
@@ -625,8 +632,6 @@ public sealed class FakeRRReliableServer : IRRReliableServerTransport
     private readonly TaskCompletionSource<bool> _stopCalled =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Action<StopReason>? _onStopped;
-    private Action<StopReason>? _heldOnStopped;
-    private StopReason? _pendingStopReason;
     private bool _running;
     private bool _terminal;
 
@@ -635,8 +640,6 @@ public sealed class FakeRRReliableServer : IRRReliableServerTransport
     public bool InitResult { get; set; } = true;
 
     public bool StartResult { get; set; } = true;
-
-    public bool HoldStopCallback { get; set; }
 
     public TimeSpan ResponseTtl { get; set; } = TimeSpan.FromSeconds(3);
 
@@ -707,35 +710,10 @@ public sealed class FakeRRReliableServer : IRRReliableServerTransport
             _running = false;
             onStopped = _onStopped;
             _onStopped = null;
-            if (HoldStopCallback)
-            {
-                _heldOnStopped = onStopped;
-                _pendingStopReason = stopReason;
-                onStopped = null;
-            }
         }
 
         onStopped?.Invoke(stopReason);
         return true;
-    }
-
-    public void ReleaseStopCallback()
-    {
-        Action<StopReason>? onStopped;
-        StopReason? reason;
-        lock (this)
-        {
-            HoldStopCallback = false;
-            onStopped = _heldOnStopped;
-            reason = _pendingStopReason;
-            _heldOnStopped = null;
-            _pendingStopReason = null;
-        }
-
-        if (onStopped is not null && reason is not null)
-        {
-            onStopped(reason);
-        }
     }
 
     public void GetControls(List<IControl> dst, Predicate<IControl>? predicate = null)
@@ -774,19 +752,13 @@ public sealed class FakeRRResponseHandle : IRRReliableResponse
 
     public bool FinishThrows { get; set; }
 
-    public bool HoldResponse { get; set; }
-
     public bool HoldFinish { get; set; }
 
     public int ResponseCalls { get; private set; }
 
     public int FinishCalls { get; private set; }
 
-    public TaskCompletionSource<bool> ResponseEntered { get; } =
-        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public TaskCompletionSource<bool> ResponseRelease { get; } =
-        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int RejectCalls { get; private set; }
 
     public TaskCompletionSource<bool> FinishEntered { get; } =
         new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -802,11 +774,6 @@ public sealed class FakeRRResponseHandle : IRRReliableResponse
         }
 
         ResponseCalls++;
-        if (HoldResponse)
-        {
-            ResponseEntered.TrySetResult(true);
-            ResponseRelease.Task.GetAwaiter().GetResult();
-        }
 
         if (ResponseThrows)
         {
@@ -848,34 +815,59 @@ public sealed class FakeRRResponseHandle : IRRReliableResponse
         return FinishResult;
     }
 
-    public SendResult Reject() => RejectResult;
+    public SendResult Reject()
+    {
+        RejectCalls++;
+        if (RejectResult != SendResult.Ok)
+        {
+            return RejectResult;
+        }
+
+        if (_onFinish is not null)
+        {
+            return _onFinish(RRReliableCompletionType.Rejected);
+        }
+
+        return SendResult.Ok;
+    }
 }
 
 /// <summary>
-/// Materialization shared by the scenario under test. The test owns the single
+/// Source shared by the scenario under test. The test owns the single
 /// server and every client it builds.
 /// </summary>
-public sealed class FakeRRReliableTransportMaterialization : ITransportMaterialization
+public sealed class FakeRRReliableTransportSource : ITransportSource
 {
     private readonly object _gate = new();
     private readonly List<FakeRRReliableClient> _clients = new();
-    private int _disposed;
 
     public TaskCompletionSource<bool> ClientBuilt { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public FakeRRReliableTransportMaterialization(
-        RecordingLogger? logger = null,
+    public FakeRRReliableTransportSource(
+        ILogger? logger = null,
         IMemoryRental? memory = null)
     {
-        Logger = logger ?? new RecordingLogger();
+        Logger = logger ?? new Logger([]);
         Memory = memory ?? MemoryRental.Shared;
     }
 
-    public TransportFormulaPair Formulas { get; } = new("fake-server", "fake-client");
+    public string ServerFormula => "fake-server";
 
-    public RecordingLogger Logger { get; }
+    public string ClientFormula => "fake-client";
 
+    public TransportType Type => TransportType.RRReliable;
+
+    /// <summary>
+    /// Test-owned logger the test hands to the scenario and to every build. The
+    /// production source owns neither, so the fake keeps them only to make
+    /// test wiring explicit.
+    /// </summary>
+    public ILogger Logger { get; }
+
+    /// <summary>
+    /// Test-owned memory the test hands to the scenario and to every build.
+    /// </summary>
     public IMemoryRental Memory { get; }
 
     public FakeRRReliableServer? Server { get; private set; }
@@ -899,27 +891,25 @@ public sealed class FakeRRReliableTransportMaterialization : ITransportMateriali
         }
     }
 
-    public ITransport BuildServer()
+    public ITransport BuildServer(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
         BuildServerCalls++;
         var server = ServerOverride ?? new FakeRRReliableServer
         {
-            Memory = Memory,
-            Log = Logger,
+            Memory = memory,
+            Log = logger,
         };
         Server = server;
         return server;
     }
 
-    public ITransport BuildClient()
+    public ITransport BuildClient(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
         BuildClientCalls++;
         var client = ClientFactory?.Invoke() ?? new FakeRRReliableClient
         {
-            Memory = Memory,
-            Log = Logger,
+            Memory = memory,
+            Log = logger,
         };
         if (Server is not null)
         {
@@ -935,23 +925,10 @@ public sealed class FakeRRReliableTransportMaterialization : ITransportMateriali
         return client;
     }
 
-    public ValueTask DisposeAsync()
-    {
-        Interlocked.Exchange(ref _disposed, 1);
-        return ValueTask.CompletedTask;
-    }
-
-    private void ThrowIfDisposed()
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            throw new ObjectDisposedException(nameof(FakeRRReliableTransportMaterialization));
-        }
-    }
 }
 
 /// <summary>
 /// Exact-counting rental for the buffer-ownership tests. Only UnionDataList
-/// acquisitions and collections are tracked; byte arrays are allocated directly
-/// by <see cref="PingPayload"/>.
+/// acquisitions and collections are tracked; byte arrays come from the shared
+/// recyclable byte-array pool and are not counted by this rental.
 /// </summary>

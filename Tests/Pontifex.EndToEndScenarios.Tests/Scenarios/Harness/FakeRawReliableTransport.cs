@@ -207,7 +207,6 @@ public sealed class FakeRawReliableServer : IRawReliableServer
     private Action<StopReason>? _onStopped;
     private bool _started;
     private bool _terminal;
-    private bool _holdSessionStops;
 
     public IRawReliableServerHandlerFactory<IRawReliableServerHandler>? Factory { get; private set; }
 
@@ -216,12 +215,6 @@ public sealed class FakeRawReliableServer : IRawReliableServer
     public bool InitResult { get; set; } = true;
 
     public bool StartResult { get; set; } = true;
-
-    public bool HoldSessionStops
-    {
-        get => _holdSessionStops;
-        set => _holdSessionStops = value;
-    }
 
     public int MessageMaxByteSize { get; set; } = 1024 * 1024;
 
@@ -318,31 +311,13 @@ public sealed class FakeRawReliableServer : IRawReliableServer
             _onStopped = null;
         }
 
-        if (!_holdSessionStops)
+        foreach (var session in sessions)
         {
-            foreach (var session in sessions)
-            {
-                session.Stop(stopReason);
-            }
+            session.Stop(stopReason);
         }
 
         onStopped?.Invoke(stopReason);
         return true;
-    }
-
-    public void CompleteSessionStops()
-    {
-        List<FakeRawReliableServerSession> sessions;
-        lock (_gate)
-        {
-            _holdSessionStops = false;
-            sessions = new List<FakeRawReliableServerSession>(Sessions);
-        }
-
-        foreach (var session in sessions)
-        {
-            session.Stop(new UserIntention("test", "session stop released"));
-        }
     }
 
     public void GetControls(List<IControl> dst, Predicate<IControl>? predicate = null)
@@ -534,29 +509,32 @@ public sealed class FakeRawReliableEndpoint : IRawReliableEndpoint
 }
 
 /// <summary>
-/// Materialization shared by the scenario under test. The test owns the single
+/// Source shared by the scenario under test. The test owns the single
 /// server and every client it builds.
 /// </summary>
-public sealed class FakeRawReliableTransportMaterialization : ITransportMaterialization
+public sealed class FakeRawReliableTransportSource : ITransportSource
 {
     private readonly object _gate = new();
     private readonly List<FakeRawReliableClient> _clients = new();
-    private int _disposed;
 
     public TaskCompletionSource<bool> ClientBuilt { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public FakeRawReliableTransportMaterialization(
-        RecordingLogger? logger = null,
+    public FakeRawReliableTransportSource(
+        ILogger? logger = null,
         IMemoryRental? memory = null)
     {
-        Logger = logger ?? new RecordingLogger();
+        Logger = logger ?? new Logger([]);
         Memory = memory ?? MemoryRental.Shared;
     }
 
-    public TransportFormulaPair Formulas { get; } = new("fake-server", "fake-client");
+    public string ServerFormula => "fake-server";
 
-    public RecordingLogger Logger { get; }
+    public string ClientFormula => "fake-client";
+
+    public TransportType Type => TransportType.RawReliable;
+
+    public ILogger Logger { get; }
 
     public IMemoryRental Memory { get; }
 
@@ -581,20 +559,18 @@ public sealed class FakeRawReliableTransportMaterialization : ITransportMaterial
         }
     }
 
-    public ITransport BuildServer()
+    public ITransport BuildServer(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
         BuildServerCalls++;
-        var server = ServerOverride ?? new FakeRawReliableServer { Memory = Memory };
+        var server = ServerOverride ?? new FakeRawReliableServer { Memory = memory };
         Server = server;
         return server;
     }
 
-    public ITransport BuildClient()
+    public ITransport BuildClient(IMemoryRental memory, ILogger logger)
     {
-        ThrowIfDisposed();
         BuildClientCalls++;
-        var client = ClientFactory?.Invoke() ?? new FakeRawReliableClient { Memory = Memory };
+        var client = ClientFactory?.Invoke() ?? new FakeRawReliableClient { Memory = memory };
         lock (_gate)
         {
             _clients.Add(client);
@@ -603,24 +579,10 @@ public sealed class FakeRawReliableTransportMaterialization : ITransportMaterial
         ClientBuilt.TrySetResult(true);
         return client;
     }
-
-    public ValueTask DisposeAsync()
-    {
-        Interlocked.Exchange(ref _disposed, 1);
-        return ValueTask.CompletedTask;
-    }
-
-    private void ThrowIfDisposed()
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            throw new ObjectDisposedException(nameof(FakeRawReliableTransportMaterialization));
-        }
-    }
 }
 
 /// <summary>
 /// Exact-counting rental for the buffer-ownership tests. Only UnionDataList
-/// acquisitions and collections are tracked; byte arrays are allocated directly
-/// by <see cref="PingPayload"/>.
+/// acquisitions and collections are tracked; byte arrays come from the shared
+/// recyclable byte-array pool and are not counted by this rental.
 /// </summary>
